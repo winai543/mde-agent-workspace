@@ -1,0 +1,131 @@
+export type MdeTheme = 'light' | 'dark' | 'ocean'
+
+export type AgentMode =
+  | 'auto'
+  | 'research'
+  | 'dashboard'
+  | 'presentation'
+  | 'demo'
+  | 'email'
+
+export type ToolKind =
+  | 'plan'
+  | 'search'
+  | 'analyze'
+  | 'write'
+  | 'validate'
+  | 'preview'
+  | 'export'
+  | 'mcp'
+
+export interface McpToolSchema {
+  name: string
+  description: string
+  inputSchema: {
+    type: 'object'
+    properties: Record<string, { type: string; description?: string; enum?: string[] }>
+    required?: string[]
+  }
+}
+
+export interface McpServerConfig {
+  id: string
+  name: string
+  description: string
+  kind: 'builtin' | 'external'
+  enabled: boolean
+  url?: string
+  headers?: Record<string, string>
+  status: 'connected' | 'disconnected' | 'error'
+  lastError?: string
+  tools: McpToolSchema[]
+  addedAt: number
+}
+
+export interface AgentMemoryFact {
+  id: string
+  key: string
+  value: string
+  createdAt: number
+}
+
+export type StepStatus = 'pending' | 'running' | 'done' | 'error'
+
+export interface AgentStep {
+  id: string
+  kind: ToolKind
+  title: string
+  detail: string
+  command?: string
+  output?: string
+  mcpServer?: string
+  mcpTool?: string
+  status: StepStatus
+  startedAt: number
+  finishedAt?: number
+  artifactId?: string
+  snapshotMarkdown?: string
+}
+
+export interface AgentPlanItem {
+  id: string
+  label: string
+  done: boolean
+}
+
+export interface Artifact {
+  id: string
+  title: string
+  filename: string
+  category: 'dashboard' | 'presentation' | 'report' | 'architecture' | 'demo' | 'email'
+  markdown: string
+  updatedAt: number
+  diagnosticsCount?: number
+}
+
+export interface AttachedFile {
+  id: string
+  name: string
+  size: number
+  type: string
+  content: string
+}
+
+export interface ChatMessage {
+  id: string
+  role: 'user' | 'assistant'
+  content: string
+  createdAt: number
+  mode?: AgentMode
+  attachments?: Array<{ id: string; name: string; size: number }>
+  plan?: AgentPlanItem[]
+  steps?: AgentStep[]
+  artifactIds?: string[]
+  isStreaming?: boolean
+}
+
+export interface TaskSession {
+  id: string
+  title: string
+  mode: AgentMode
+  status: 'idle' | 'running' | 'completed' | 'error'
+  pinned?: boolean
+  createdAt: number
+  updatedAt: number
+  messages: ChatMessage[]
+  artifacts: Artifact[]
+  activeArtifactId: string | null
+}
+
+export type LlmProvider = 'builtin' | 'openai' | 'gemini' | 'custom'
+
+export interface AgentSettings {
+  provider: LlmProvider
+  apiKey: string
+  baseUrl: string
+  model: string
+  systemPrompt: string
+  theme: MdeTheme
+  allowDemos: boolean
+  showDiagnostics: boolean
+}

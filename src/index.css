@@ -1,0 +1,218 @@
+@layer theme, base, components, utilities;
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities);
+
+@layer base {
+  *,
+  ::after,
+  ::before {
+    box-sizing: border-box;
+  }
+
+  /* Apply Tailwind Preflight reset ONLY outside mde-document so Shadow DOM :host
+     padding, margin, and border on all <mde-*> and <mde-ui-*> elements stay 100% intact. */
+  :where(*):not(mde-document, mde-document *) {
+    margin: 0;
+    padding: 0;
+    border: 0 solid;
+  }
+
+  :where(ul, ol):not(mde-document, mde-document *) {
+    list-style: none;
+  }
+
+  :where(button, input, select, textarea):not(mde-document, mde-document *) {
+    font: inherit;
+    letter-spacing: inherit;
+    color: inherit;
+    background-color: transparent;
+  }
+
+  :where(button):not(mde-document, mde-document *) {
+    cursor: pointer;
+  }
+
+  :root,
+  [data-app-theme="light"] {
+    --bg-canvas: #faf9f6;
+    --bg-sidebar: #f3f1ec;
+    --bg-surface: #ffffff;
+    --bg-subtle: #f5f3ee;
+    --bg-hover: #eceae3;
+    --border-hairline: #e5e2da;
+    --border-strong: #d4d0c5;
+    --text-primary: #18181b;
+    --text-secondary: #52525b;
+    --text-muted: #78756e;
+    --accent: #0d9488;
+    --accent-hover: #0f766e;
+    --accent-soft: #ccfbf1;
+    --accent-ink: #115e59;
+    --brand-accent: #0d9488;
+    --brand-tint: #f0fdfa;
+    --ring-focus: rgba(13, 148, 136, 0.28);
+  }
+
+  [data-app-theme="dark"] {
+    --bg-canvas: #0e1014;
+    --bg-sidebar: #13161c;
+    --bg-surface: #181c24;
+    --bg-subtle: #1e232d;
+    --bg-hover: #252b38;
+    --border-hairline: #272d3a;
+    --border-strong: #374052;
+    --text-primary: #f4f4f5;
+    --text-secondary: #b4bac8;
+    --text-muted: #7c8599;
+    --accent: #2dd4bf;
+    --accent-hover: #14b8a6;
+    --accent-soft: rgba(45, 212, 191, 0.14);
+    --accent-ink: #5eead4;
+    --brand-accent: #2dd4bf;
+    --brand-tint: rgba(45, 212, 191, 0.14);
+    --ring-focus: rgba(45, 212, 191, 0.3);
+  }
+
+  [data-app-theme="ocean"] {
+    --bg-canvas: #f2f7fa;
+    --bg-sidebar: #e7f0f6;
+    --bg-surface: #ffffff;
+    --bg-subtle: #edf4f9;
+    --bg-hover: #dfeaf2;
+    --border-hairline: #d1e0ec;
+    --border-strong: #b6cde0;
+    --text-primary: #0f2438;
+    --text-secondary: #3b5873;
+    --text-muted: #64819b;
+    --accent: #0284c7;
+    --accent-hover: #0369a1;
+    --accent-soft: #e0f2fe;
+    --accent-ink: #075985;
+    --brand-accent: #0284c7;
+    --brand-tint: #e0f2fe;
+    --ring-focus: rgba(2, 132, 199, 0.26);
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: "Inter", "Noto Sans Thai", system-ui, -apple-system, sans-serif;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+}
+
+/* Custom slim scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background-color: var(--border-strong);
+  border-radius: 9999px;
+}
+
+/* MDE container integration inside chat & workspace
+   NOTE: Never reference --accent here because mde-document sets --accent: var(--mde-accent),
+   which would create a CSS custom property cycle. Always use --brand-accent instead. */
+.mde-chat-surface > mde-document,
+.mde-chat-surface > mde-document[data-theme] {
+  --mde-font: "Inter", "Noto Sans Thai", system-ui, sans-serif;
+  --mde-mono: "JetBrains Mono", ui-monospace, monospace;
+  --mde-size: 14.5px;
+  --mde-leading: 1.72;
+  --mde-measure: 100%;
+  --mde-accent: var(--brand-accent);
+  --mde-tint: var(--brand-tint);
+  --mde-panel: var(--bg-surface);
+  --mde-border: var(--border-hairline);
+  --mde-heading: var(--text-primary);
+  --mde-text: var(--text-primary);
+  --mde-muted: var(--text-muted);
+  background: transparent !important;
+  padding: 0 !important;
+  max-width: 100% !important;
+  min-width: 0;
+  width: 100%;
+}
+
+.mde-workspace-surface > mde-document,
+.mde-workspace-surface > mde-document[data-theme] {
+  --mde-font: "Inter", "Noto Sans Thai", system-ui, sans-serif;
+  --mde-mono: "JetBrains Mono", ui-monospace, monospace;
+  --mde-size: 15px;
+  --mde-leading: 1.75;
+  --mde-measure: 100%;
+  --mde-accent: var(--brand-accent);
+  --mde-tint: var(--brand-tint);
+  --mde-panel: var(--bg-surface);
+  --mde-border: var(--border-hairline);
+  --mde-heading: var(--text-primary);
+  --mde-text: var(--text-primary);
+  --mde-muted: var(--text-muted);
+  background: transparent !important;
+  max-width: 100% !important;
+  min-width: 0;
+  width: 100%;
+}
+
+mde-document mde-heading h1,
+mde-document mde-heading h2,
+mde-document mde-heading h3 {
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+
+mde-document mde-inline-code code {
+  white-space: break-spaces;
+  word-break: break-word;
+}
+
+@keyframes pulse-dot {
+  0%, 100% {
+    opacity: 0.35;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.1);
+  }
+}
+
+.animate-pulse-dot {
+  animation: pulse-dot 1.4s ease-in-out infinite;
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  html,
+  body,
+  #root {
+    height: auto !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+  }
+  section {
+    border: 0 !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+}
