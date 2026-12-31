@@ -145,9 +145,16 @@ export function AgentTimeline({
                       </svg>
                     )}
                   </span>
-                  <span className={item.done ? 'line-through opacity-75' : 'font-medium'}>
-                    {item.label}
-                  </span>
+                  <div className="min-w-0">
+                    <span className={item.done ? 'line-through opacity-75' : 'font-medium'}>
+                      {item.label}
+                    </span>
+                    {item.outline && item.outline.length > 0 && (
+                      <ol className="mt-1 list-decimal space-y-1 pl-4 text-[var(--text-secondary)]">
+                        {item.outline.map(label => <li key={label}>{label}</li>)}
+                      </ol>
+                    )}
+                  </div>
                 </div>
               ))}
             </div>

@@ -1,9 +1,16 @@
 import type { AgentSettings } from '../types'
 import { geminiText, getLlmConnection, llmError } from './llmSettings.ts'
 
-type LlmFormat = 'gemini' | 'chat' | 'responses'
+import {
+  failedLlmBody, fetchLlm, finishLlmRequest, getResponseIdentity, getResponseStatus, readLlmJson, readLlmUsage,
+  type LlmApi, type LlmStage, type LlmUsage, type UsageContext, type UsageStatus,
+} from './llmUsage.ts'
 
-export function createLlmClient(settings: AgentSettings, signal?: AbortSignal) {
+export { formatCachedTokens, readLlmUsage } from './llmUsage.ts'
+export type { LlmUsage } from './llmUsage.ts'
+type LlmFormat = Exclude<LlmApi, 'images'>
+
+export function createLlmClient(settings: AgentSettings, signal?: AbortSignal, stage: LlmStage = 'main', context?: UsageContext) {
   const { baseUrl, model, headers } = getLlmConnection(settings)
   if (!model) throw new Error('Select or enter a model ID in Settings.')
   if (settings.provider === 'gemini' && !/^[\w.-]+$/.test(model)) {
@@ -25,10 +32,11 @@ export function createLlmClient(settings: AgentSettings, signal?: AbortSignal) {
         model,
         stream,
         ...(format === 'responses' ? { store: false } : {}),
+        ...(settings.provider === 'openai' && format === 'chat' && stream ? { stream_options: { include_usage: true } } : {}),
       }
       const url = format === 'gemini' ?
         endpoint + (stream ? ':streamGenerateContent?alt=sse' : ':generateContent') : endpoint
-      return fetch(url, {
+      return fetchLlm({ ...context, provider: settings.provider, model, api: format, stage }, url, {
         method: 'POST',
         headers: { ...headers, 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -60,6 +68,7 @@ export function createLlmClient(settings: AgentSettings, signal?: AbortSignal) {
     body: Record<string, unknown>,
     onText: (text: string) => void = () => {},
     onStreamFallback?: () => void,
+    onUsage?: (usage: LlmUsage) => void,
   ) {
     let response = await request(body, settings.llmStreaming !== false)
     if (!response.ok) {
@@ -72,12 +81,19 @@ export function createLlmClient(settings: AgentSettings, signal?: AbortSignal) {
     }
 
     if (!response.headers.get('content-type')?.includes('text/event-stream') || !response.body) {
-      return readLlmText(format, await response.json())
+      const data = await readLlmJson(format, response, signal)
+      const usage = readLlmUsage(format, data)
+      if (usage) onUsage?.(usage)
+      return readLlmText(format, data)
     }
 
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
     let buffer = ''
     let full = ''
+    let latestUsage: LlmUsage | undefined
+    let resolvedModel: string | undefined
+    let responseId: string | undefined
+    let status: UsageStatus = 'incomplete'
     try {
       while (true) {
         const { done, value } = await reader.read()
@@ -88,9 +104,19 @@ export function createLlmClient(settings: AgentSettings, signal?: AbortSignal) {
           const payload = event.split(/\r?\n/).filter(line => line.startsWith('data:'))
             .map(line => line.slice(5).trimStart()).join('\n')
           if (!payload) continue
-          if (payload === '[DONE]') return full
+          if (payload === '[DONE]') {
+            status = 'completed'
+            return full
+          }
           const data = JSON.parse(payload)
+          const identity = getResponseIdentity(format, data)
+          resolvedModel = identity.resolvedModel ?? resolvedModel
+          responseId = identity.responseId ?? responseId
+          const usage = readLlmUsage(format, data)
+          if (usage) latestUsage = { ...latestUsage, ...usage }
+          status = getResponseStatus(format, data) ?? status
           if (format === 'responses' && data.type === 'response.completed') {
+            status = 'completed'
             return readLlmText(format, data.response) || full
           }
           const delta = readLlmText(format, data, true)
@@ -104,7 +130,16 @@ export function createLlmClient(settings: AgentSettings, signal?: AbortSignal) {
           return full
         }
       }
+    } catch (error) {
+      const failure = failedLlmBody(signal)
+      finishLlmRequest(response, {
+        ...failure, status: signal?.aborted || status === 'completed' ? failure.status : status,
+        usage: latestUsage, resolvedModel, responseId,
+      })
+      throw error
     } finally {
+      finishLlmRequest(response, { status, usage: latestUsage, resolvedModel, responseId })
+      if (latestUsage) onUsage?.(latestUsage)
       void reader.cancel().catch(() => {})
     }
   }
@@ -150,7 +185,7 @@ export async function toolRequestRejected(response: Response, canFallback: boole
 }
 
 export async function testLlmConnection(settings: AgentSettings, signal?: AbortSignal) {
-  const { model, format, generate } = createLlmClient(settings, signal)
+  const { model, format, generate } = createLlmClient(settings, signal, 'test')
   const prompt = 'Reply with only the word OK.'
   const body = format === 'gemini' ? { contents: [{ role: 'user', parts: [{ text: prompt }] }] } :
     format === 'responses' ? { input: prompt } : { messages: [{ role: 'user', content: prompt }] }

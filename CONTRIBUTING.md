@@ -10,6 +10,8 @@ Use the Node version in `.nvmrc`. Run `npm ci` from the repository root and `npm
 | `src/lib/sessions.ts` | Restore and validate saved sessions and backups |
 | `src/lib/scenarios.ts` | Starter prompts and built-in templates |
 | `src/lib/agentEngine.ts` | Local execution, model requests and tool loops |
+| `src/lib/llmWorkflow.ts`, `src/lib/llmClient.ts` | Role-specific prompts, tool selection, model transport, and streaming |
+| `src/lib/llmUsage.ts`, `src/components/UsageModal.tsx` | Provider-reported usage, local request logs, filters, and CSV export |
 | `src/lib/mcpRegistry.ts`, `src/lib/documentTools.ts` | Tool schemas, execution, memory and HTTP transport |
 | `src/lib/mde.ts`, `src/components/` | Rendering, exports and user interface |
 | `tests/` | Node tests with mocked browser storage and HTTP |

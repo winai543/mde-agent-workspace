@@ -2,7 +2,7 @@
 
 Build dashboards, slides, technical documents, interactive demos, and MJML emails in a browser workspace with chat, editable Markdown, and live previews. Start with a built-in template or connect a model to work from your own brief. The React and TypeScript app uses [@winai/mde](https://github.com/winai543/mde) to render documents.
 
-[Quick start](#quick-start) · [Workspace](#work-in-the-workspace) · [Model setup](#connect-a-model) · [MCP Hub](#mcp-hub) · [Deployment](#build-and-deploy)
+[Quick start](#quick-start) · [Workspace](#work-in-the-workspace) · [Model setup](#connect-a-model) · [Usage & Logs](#usage--logs) · [MCP Hub](#mcp-hub) · [Deployment](#build-and-deploy)
 
 ![MDE Agent Workspace showing a completed sales task and an interactive dashboard with KPI sparklines and a revenue chart](docs/screenshots/dashboard-workspace.webp)
 
@@ -82,11 +82,31 @@ The chat records the plan, tool steps, and output. In the Workspace, **Preview**
 
 The app remembers the selected model for each provider. Re-enter the API key after reloading the page, switching providers, or editing a custom endpoint.
 
+### Use different models for planning and suggestions
+
+Under **Settings → Workflow models**, enable LLM planning to let a model produce a short plan and select relevant MCP tools from the enabled registry. The main model uses that plan as guidance, calls the selected tools when needed, and writes the result. You can assign a separate model to planning or follow-up suggestions. Leave a role's model ID empty to use the main model. All roles use the selected provider and credentials.
+
+Start with a fast text model for planning and suggestions, then choose the main model for the complexity of the output and any required vision or tool calling. Planning adds one request, and optional follow-up suggestions add another after the result is ready. Click a generated suggestion to put it in the composer for review. If planning fails, the main model continues with the enabled registry. The MCP toggle applies to both planning and execution.
+
+### Prompt caching
+
+The app puts reusable instructions first, sends tool definitions in a stable order, and places fresh request details after the reusable context. Supported OpenAI and Gemini models can apply their native prefix caches. **Log** shows cached input token counts when the provider reports them. Cache hits depend on matching prefixes, model thresholds, and provider settings. Changing models or tool sets can reduce reuse. The app sends a new generation request each time and leaves cache retention at the provider default.
+
+[OpenAI prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching) · [Gemini context caching](https://ai.google.dev/gemini-api/docs/caching)
+
 ### Analyze, create, and edit images
 
 - **Analyze an image.** Choose a vision-capable chat model, attach a PNG, JPEG, or WebP, and ask a question or request a document. Follow-ups can include images from the recent conversation, up to four images per request. [OpenAI vision](https://developers.openai.com/api/docs/guides/images-vision) · [Gemini image understanding](https://ai.google.dev/gemini-api/docs/image-understanding)
 - **Create or edit an image.** Choose an image model under **Settings → Image generation**, then select **Create Image** in the composer. Add a reference image if your model supports editing. OpenAI uses the Images API and Gemini uses image output from `generateContent`. Compatible endpoints must return supported raster image data as base64. [OpenAI Images API](https://developers.openai.com/api/reference/resources/images/methods/generate) · [Gemini image generation](https://ai.google.dev/gemini-api/docs/image-generation) · [OpenRouter Images API](https://openrouter.ai/docs/guides/overview/multimodal/image-generation)
 - **Reuse an image.** In the Workspace preview, choose **Attach to chat** to send a generated image in another request within the attachment size limit.
+
+## Usage & Logs
+
+Open **Usage & Logs** in the sidebar. Filter by time, provider, model, role, status, or current task. The page shows one row per model request, including planning, the main model's tool rounds, follow-up suggestions, image calls, connection tests, and retries. Built-in tasks and model list requests do not generate model usage rows.
+
+- **Read the totals.** Token counts come from API responses. A dash means the provider did not report that field. A reported zero remains zero. The cards show how many matching requests reported each count. Failed, cancelled, and unconfirmed requests can lack usage data, so the sums cover reported usage only.
+- **Understand the breakdown.** Cached input can be part of input. Some APIs include reasoning in output, while Gemini reports candidate output and reasoning separately. Use the provider's reported total to avoid double-counting. The page does not estimate charges or reconcile requests from other browsers or applications. [OpenAI token counting](https://developers.openai.com/api/docs/guides/token-counting) · [Gemini GenerateContent usage](https://ai.google.dev/api/generate-content)
+- **Export or clear.** Export the filtered rows to CSV, including timestamps, status, token fields, and provider request and response IDs when available. The logs are stored in a separate IndexedDB database for this browser origin. They contain request metadata and token counts. Prompts, responses, API keys, and MCP tool arguments are excluded. Workspace backups do not include usage logs. **Clear logs** deletes the local usage history.
 
 ## MCP Hub
 

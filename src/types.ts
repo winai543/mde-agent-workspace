@@ -72,6 +72,7 @@ export interface AgentPlanItem {
   id: string
   label: string
   done: boolean
+  outline?: string[]
 }
 
 export interface Artifact {
@@ -109,6 +110,7 @@ export interface ChatMessage {
   plan?: AgentPlanItem[]
   steps?: AgentStep[]
   artifactIds?: string[]
+  suggestions?: { artifactId?: string; items: string[] }
   isStreaming?: boolean
 }
 
@@ -127,6 +129,13 @@ export interface TaskSession {
 
 export type LlmProvider = 'builtin' | 'openai' | 'gemini' | 'custom'
 
+export interface LlmWorkflowSettings {
+  enabled?: boolean
+  plannerModel?: string
+  suggestionsModel?: string
+  suggestionsEnabled?: boolean
+}
+
 export interface AgentSettings {
   provider: LlmProvider
   apiKey: string
@@ -134,6 +143,7 @@ export interface AgentSettings {
   model: string
   modelsByProvider?: Partial<Record<LlmProvider, string>>
   imageModelsByProvider?: Partial<Record<LlmProvider, string>>
+  workflowByProvider?: Partial<Record<LlmProvider, LlmWorkflowSettings>>
   geminiApiVersion?: 'v1' | 'v1beta'
   openaiApiMode?: 'chat' | 'responses'
   llmStreaming?: boolean

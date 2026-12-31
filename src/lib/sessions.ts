@@ -56,6 +56,15 @@ export function restoreSessions(input: unknown): TaskSession[] {
     messages: session.messages.map(message => ({
       ...message,
       isStreaming: false,
+      suggestions: Array.isArray(message.suggestions?.items) && message.suggestions.items.length <= 3 &&
+          message.suggestions.items.every(item => typeof item === 'string' && item.trim() && item.length <= 100) &&
+          (message.suggestions.artifactId === undefined || typeof message.suggestions.artifactId === 'string') ?
+        message.suggestions : undefined,
+      plan: message.plan?.map(item => ({
+        ...item,
+        outline: Array.isArray(item.outline) && item.outline.length <= 4 &&
+          item.outline.every(line => typeof line === 'string' && line.length <= 180) ? item.outline : undefined,
+      })),
       attachments: message.attachments?.map(file => ({
         ...file,
         image: isRasterImage(file.image) && imageByteSize(file.image) <= MAX_ATTACHMENT_BYTES ? file.image : undefined,

@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createLlmClient, testLlmConnection, toolRequestRejected } from '../src/lib/llmClient.ts'
+import { createLlmClient, readLlmUsage, testLlmConnection, toolRequestRejected } from '../src/lib/llmClient.ts'
 import { generateLlmImages } from '../src/lib/llmImages.ts'
 import { geminiParts, imageDataUrl, imageMessageContent, parseRasterImage } from '../src/lib/images.ts'
 import { getLlmConnection, listLlmModels, switchLlmProvider } from '../src/lib/llmSettings.ts'
 import { restoreSessions } from '../src/lib/sessions.ts'
+import { getRoleModel, getWorkflow, planLlmTask, suggestLlmFollowups } from '../src/lib/llmWorkflow.ts'
+import { getResponseStatus, summarizeUsage } from '../src/lib/llmUsage.ts'
 
 const settings = {
   provider: 'openai', apiKey: 'fixture', model: 'gpt-4o-mini', baseUrl: '', llmStreaming: true,
@@ -150,4 +152,104 @@ test('restored sessions retain valid image assets and discard invalid image data
   assert.deepEqual(restored.artifacts, [artifact])
   assert.deepEqual(restored.messages[0].attachments[0].image, image)
   assert.equal(restored.messages[0].attachments[1].image, undefined)
+})
+
+test('planning and suggestion models use the current provider and roles are opt-in', () => {
+  assert.equal(getWorkflow(settings), undefined)
+  const routed = { ...settings, workflowByProvider: { openai: { enabled: true, plannerModel: ' planner-fixture ' } } }
+  assert.equal(getRoleModel(routed, 'plannerModel'), 'planner-fixture')
+  assert.equal(getRoleModel(routed, 'suggestionsModel'), 'gpt-4o-mini')
+  assert.equal(getWorkflow(switchLlmProvider(routed, 'gemini')), undefined)
+  assert.equal(getWorkflow({ ...routed, provider: 'builtin' }), undefined)
+})
+
+test('planning sends a stable catalog and rejects tool IDs outside it', async t => {
+  const bodies = []
+  const configured = { ...settings, openaiApiMode: 'responses', workflowByProvider: {
+    openai: { enabled: true, plannerModel: 'planner-fixture' },
+  } }
+  let chosen = 'analytics'
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(url, 'https://api.openai.com/v1/responses')
+    const body = JSON.parse(options.body)
+    assert.equal(body.model, 'planner-fixture')
+    assert.equal(body.store, false)
+    assert.equal(body.stream, false)
+    assert.equal(body.tools, undefined)
+    bodies.push(body)
+    return Response.json({
+      status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text',
+        text: JSON.stringify({ steps: ['Analyze the dataset'], tools: [chosen] }),
+      }] }], usage: { input_tokens: 1100, input_tokens_details: { cached_tokens: 1024 } },
+    })
+  })
+  const input = {
+    mode: 'dashboard', prompt: 'Build a dashboard', history: [], attachments: [],
+    tools: [{ id: 'web', description: 'Fetch context' }, { id: 'analytics', description: 'Analyze numbers' }],
+  }
+  const result = await planLlmTask(configured, input)
+  assert.deepEqual(result.tools, new Set(['analytics']))
+  assert.equal(result.usage.cachedInputTokens, 1024)
+  await planLlmTask(configured, { ...input, tools: input.tools.slice().reverse(), prompt: 'Plot the dataset' })
+  assert.equal(bodies[0].input[0].role, 'developer')
+  assert.deepEqual(bodies[0].input[0], bodies[1].input[0])
+  assert.deepEqual(JSON.parse(bodies[0].input[1].content).tools, JSON.parse(bodies[1].input[1].content).tools)
+  chosen = 'unregistered-tool'
+  await assert.rejects(planLlmTask(configured, input), /invalid/)
+})
+
+test('follow-up suggestions use the configured model and accept an empty suggestion list', async t => {
+  const configured = { ...settings, provider: 'gemini', geminiApiVersion: 'v1', workflowByProvider: {
+    gemini: { enabled: true, suggestionsModel: 'models/quick-fixture' },
+  } }
+  let items = ['เพิ่มกราฟรายเดือน', 'เพิ่มกราฟรายเดือน']
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(url, 'https://generativelanguage.googleapis.com/v1/models/quick-fixture:generateContent')
+    const body = JSON.parse(options.body)
+    assert.ok(body.systemInstruction.parts[0].text.includes('data'))
+    assert.equal(body.tools, undefined)
+    return Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify({ suggestions: items }) }] } }],
+      usageMetadata: { promptTokenCount: 1200, cachedContentTokenCount: 1024 } })
+  })
+  const input = { prompt: 'สรุปยอดขาย', summary: 'ยอดขายเพิ่มขึ้น 5%' }
+  assert.deepEqual((await suggestLlmFollowups(configured, input)).items, ['เพิ่มกราฟรายเดือน'])
+  items = []
+  assert.deepEqual((await suggestLlmFollowups(configured, input)).items, [])
+})
+
+test('OpenAI streaming reports cached input tokens once from the usage event', async t => {
+  const events = [
+    { choices: [{ delta: { content: 'Reported' } }] },
+    { choices: [], usage: { prompt_tokens: 1024, prompt_tokens_details: { cached_tokens: 0 } } },
+  ]
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    assert.equal(JSON.parse(options.body).stream_options.include_usage, true)
+    return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join('') + 'data: [DONE]\n\n', {
+      headers: { 'content-type': 'text/event-stream' },
+    })
+  })
+  const reports = []
+  await createLlmClient(settings).generate({ messages: [{ role: 'user', content: 'Text' }] }, undefined, undefined,
+    report => reports.push(report))
+  assert.deepEqual(reports, [{ inputTokens: 1024, cachedInputTokens: 0 }])
+  assert.equal(readLlmUsage('gemini', { candidates: [] }), undefined)
+})
+
+test('usage totals preserve provider counts, omit missing values, and avoid double-counting breakdowns', () => {
+  const gemini = readLlmUsage('gemini', { usageMetadata: {
+    promptTokenCount: 100, cachedContentTokenCount: 40, candidatesTokenCount: 5,
+    toolUsePromptTokenCount: 3, thoughtsTokenCount: 12, totalTokenCount: 120,
+  } })
+  const images = readLlmUsage('images', { usage: { input_tokens: 10, output_tokens: 0 } })
+  assert.deepEqual(gemini, {
+    inputTokens: 100, outputTokens: 5, totalTokens: 120, cachedInputTokens: 40, reasoningTokens: 12, toolInputTokens: 3,
+  })
+  assert.deepEqual(images, { inputTokens: 10, outputTokens: 0 })
+  const totals = summarizeUsage([{ usage: gemini }, { usage: images }, {}])
+  assert.deepEqual(totals.totalTokens, { tokens: 120, reported: 1 })
+  assert.deepEqual(totals.outputTokens, { tokens: 5, reported: 2 })
+  assert.deepEqual(totals.cachedInputTokens, { tokens: 40, reported: 1 })
+  assert.equal(readLlmUsage('chat', { usage: { prompt_tokens: -1, total_tokens: '5' } }), undefined)
+  assert.equal(getResponseStatus('responses', { response: { status: 'incomplete' } }), 'incomplete')
+  assert.equal(getResponseStatus('gemini', { candidates: [{ finishReason: 'MALFORMED_FUNCTION_CALL' }] }), 'incomplete')
 })

@@ -2,12 +2,14 @@ import type { AgentSettings, RasterImage } from '../types'
 import { geminiParts, imageBlob, imageDataUrl, imageExtension, parseRasterImage } from './images.ts'
 import { readLlmText } from './llmClient.ts'
 import { getImageModel, getLlmConnection, llmError } from './llmSettings.ts'
+import { fetchLlm, readLlmJson, type UsageContext } from './llmUsage.ts'
 
 export async function generateLlmImages(
   settings: AgentSettings,
   prompt: string,
   references: RasterImage[],
   signal?: AbortSignal,
+  context?: UsageContext,
 ) {
   if (settings.provider === 'builtin') throw new Error('Connect an image generation provider in Settings.')
   const model = getImageModel(settings)
@@ -15,6 +17,7 @@ export async function generateLlmImages(
 
   const { baseUrl, headers } = getLlmConnection(settings)
   const gemini = settings.provider === 'gemini'
+  const api = gemini ? 'gemini' : 'images'
   const openRouter = new URL(baseUrl).hostname === 'openrouter.ai'
   const legacyOpenAi = settings.provider === 'openai' && model.startsWith('dall-e-')
   let endpoint = baseUrl + '/images/generations'
@@ -56,7 +59,7 @@ export async function generateLlmImages(
   const serialized = body instanceof FormData ? body : JSON.stringify(body)
   let response: Response
   try {
-    response = await fetch(endpoint, {
+    response = await fetchLlm({ ...context, provider: settings.provider, model, api, stage: 'image' }, endpoint, {
       method: 'POST',
       body: serialized,
       headers: typeof serialized === 'string' ? { ...headers, 'Content-Type': 'application/json' } : headers,
@@ -70,7 +73,7 @@ export async function generateLlmImages(
   }
   if (!response.ok) throw new Error((await llmError(response)).message)
 
-  const data = await response.json()
+  const data = await readLlmJson(api, response, signal)
   const text = gemini ? readLlmText('gemini', data) : ''
   const payloads: unknown[] = gemini ?
     (data.candidates?.[0]?.content?.parts ?? [])

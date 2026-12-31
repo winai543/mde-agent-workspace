@@ -32,6 +32,8 @@ import { imageByteSize, imageDataUrl, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, rea
 import { STARTER_TASKS } from './lib/scenarios'
 import { runAgentTask } from './lib/agentEngine'
 import { getLlmModel } from './lib/llmSettings'
+import { getRoleModel, getWorkflow, suggestLlmFollowups } from './lib/llmWorkflow'
+import { formatCachedTokens } from './lib/llmClient'
 import { downloadFile } from './lib/mde'
 import {
   getActiveMcpTools,
@@ -45,9 +47,13 @@ import { WorkspacePanel, type WorkspaceTab } from './components/WorkspacePanel'
 import { SettingsModal } from './components/SettingsModal'
 import { McpModal } from './components/McpModal'
 import { TaskComposer } from './components/TaskComposer'
+import { UsageModal } from './components/UsageModal'
 
 const SESSIONS_STORAGE_KEY = 'mde-agent-sessions-v1'
 const SETTINGS_STORAGE_KEY = 'mde-agent-settings-v1'
+const defaultFollowups = [
+  'Add an FAQ section', 'Add a comparison table', 'Add a performance chart', 'Add a verification checklist',
+]
 
 const DEFAULT_SETTINGS: AgentSettings = {
   provider: 'builtin',
@@ -100,6 +106,7 @@ export default function App() {
   const [isResizing, setIsResizing] = useState(false)
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [usageOpen, setUsageOpen] = useState(false)
   const [mcpOpen, setMcpOpen] = useState(false)
   const [mcpServers, setMcpServers] = useState<McpServerConfig[]>(loadMcpServers)
   const [saveFailed, setSaveFailed] = useState(false)
@@ -397,9 +404,11 @@ export default function App() {
     setWorkspaceOpen(true)
     setWorkspaceTab(selectedMode === 'email' ? 'email' : 'preview')
 
+    abortRef.current?.abort()
     const controller = new AbortController()
     abortRef.current = controller
     const targetSessionId = sessionId
+    const usageContext = { sessionId: targetSessionId, messageId: assistantMsgId }
     const currentActiveArtifact = activeSession
       ? activeSession.artifacts.find((a) => a.id === activeSession.activeArtifactId) ??
         activeSession.artifacts[activeSession.artifacts.length - 1] ??
@@ -408,7 +417,7 @@ export default function App() {
     const priorHistory = activeSession ? activeSession.messages : []
 
     try {
-      await runAgentTask(
+      const completion = await runAgentTask(
         text,
         selectedMode,
         settings,
@@ -476,8 +485,10 @@ export default function App() {
           attachments: activeAttachments,
           mcpServers,
           sessions,
+          usageContext,
         },
       )
+      controller.signal.throwIfAborted()
 
       updateSession(targetSessionId, (s) => ({
         ...s,
@@ -487,6 +498,32 @@ export default function App() {
           m.id === assistantMsgId ? { ...m, isStreaming: false } : m,
         ),
       }))
+      const workflow = getWorkflow(settings)
+      if (completion && workflow?.enabled && workflow.suggestionsEnabled !== false) {
+        const step: AgentStep = {
+          id: `${assistantMsgId}-suggestions`, kind: 'analyze', title: 'Suggest next actions',
+          detail: getRoleModel(settings, 'suggestionsModel'), status: 'done', startedAt: Date.now(),
+        }
+        let suggestions: ChatMessage['suggestions']
+        try {
+          const result = await suggestLlmFollowups(settings, completion, controller.signal, usageContext)
+          suggestions = { artifactId: completion.artifact?.id, items: result.items }
+          step.output = [
+            `${result.items.length} suggested next actions.`, result.usage && formatCachedTokens(result.usage),
+          ].filter(Boolean).join(' ')
+        } catch {
+          step.status = 'error'
+          step.output = 'Model suggestions unavailable. The response is ready.'
+        }
+        if (controller.signal.aborted) return
+        step.finishedAt = Date.now()
+        updateSession(targetSessionId, session => ({
+          ...session,
+          messages: session.messages.map(message => message.id === assistantMsgId ? {
+            ...message, suggestions, steps: [...(message.steps ?? []), step],
+          } : message),
+        }))
+      }
     } catch (err) {
       const isAbort = err instanceof DOMException && err.name === 'AbortError'
       const errorText = isAbort
@@ -681,6 +718,9 @@ export default function App() {
       activeSession.artifacts[activeSession.artifacts.length - 1] ??
       null
     : null
+  const suggested = activeSession?.messages.at(-1)?.suggestions
+  const currentSuggestions = suggested?.artifactId === activeArtifactForModal?.id ? suggested : undefined
+  const followups = currentSuggestions?.items ?? (activeArtifactForModal ? defaultFollowups : [])
 
   const composerProps = {
     prompt,
@@ -735,6 +775,7 @@ export default function App() {
           onOpenMcp={() => setMcpOpen(true)}
           mcpToolCount={activeMcpToolCount}
           onOpenSettings={() => setSettingsOpen(true)}
+          onOpenUsage={() => setUsageOpen(true)}
         />
       </div>
 
@@ -1107,17 +1148,12 @@ export default function App() {
                     {/* Smart Follow-up Suggestions + Regenerate */}
                     {!isRunning && activeSession.messages.length > 0 && (
                       <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                        {activeArtifactForModal && activeArtifactForModal.category !== 'image' && mode !== 'image' &&
-                          [
-                            'Add an FAQ section',
-                            'Add a comparison table',
-                            'Add a performance chart',
-                            'Add a verification checklist',
-                          ].map((suggestion) => (
+                        {activeArtifactForModal?.category !== 'image' && mode !== 'image' &&
+                          followups.map((suggestion) => (
                             <button
                               key={suggestion}
                               type="button"
-                              onClick={() => handleSubmit(suggestion)}
+                              onClick={() => currentSuggestions ? setPrompt(suggestion) : handleSubmit(suggestion)}
                               className="rounded-full border px-3 py-1 text-[11px] font-medium transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
                               style={{
                                 backgroundColor: 'var(--bg-surface)',
@@ -1223,6 +1259,8 @@ export default function App() {
       </div>
 
       {/* Settings Modal */}
+      {usageOpen && <UsageModal activeSessionId={activeSessionId} onClose={() => setUsageOpen(false)} />}
+
       {settingsOpen && <SettingsModal
         settings={settings}
         sessionCount={sessions.length}

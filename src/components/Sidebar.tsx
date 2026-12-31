@@ -16,6 +16,7 @@ import {
   Pencil,
   Check,
   Plug,
+  History,
 } from 'lucide-react'
 import type { AgentSettings, MdeTheme, TaskSession } from '../types'
 
@@ -34,6 +35,7 @@ interface SidebarProps {
   onOpenMcp: () => void
   mcpToolCount: number
   onOpenSettings: () => void
+  onOpenUsage: () => void
 }
 
 export function Sidebar({
@@ -51,6 +53,7 @@ export function Sidebar({
   onOpenMcp,
   mcpToolCount,
   onOpenSettings,
+  onOpenUsage,
 }: SidebarProps) {
   const [query, setQuery] = useState('')
   const [editingId, setEditingId] = useState<string | null>(null)
@@ -405,6 +408,11 @@ export function Sidebar({
           >
             {settings.provider === 'builtin' ? 'Auto' : settings.provider}
           </span>
+        </button>
+        <button type="button" onClick={onOpenUsage}
+          className="flex w-full items-center gap-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 text-xs font-medium hover:bg-[var(--bg-hover)]">
+          <History className="h-3.5 w-3.5 text-[var(--accent)]" aria-hidden="true" />
+          Usage &amp; Logs
         </button>
       </div>
     </aside>

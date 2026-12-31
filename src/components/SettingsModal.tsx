@@ -15,8 +15,9 @@ import {
   Trash2,
   Database,
 } from 'lucide-react'
-import type { AgentSettings, LlmProvider, MdeTheme } from '../types'
+import type { AgentSettings, LlmProvider, LlmWorkflowSettings, MdeTheme } from '../types'
 import { testLlmConnection } from '../lib/llmClient'
+import { getWorkflow } from '../lib/llmWorkflow'
 import {
   customEndpoints, defaultImageModels, defaultModels, getImageModel, getLlmModel, listLlmModels, switchLlmProvider,
 } from '../lib/llmSettings'
@@ -84,6 +85,9 @@ export function SettingsModal({
   const [confirmClear, setConfirmClear] = useState(false)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const requestRef = useRef<AbortController | null>(null)
+  const workflow = getWorkflow(settings)
+  const textModels = models ?? (settings.provider === 'custom' && settings.baseUrl === customEndpoints[0].url ?
+    [defaultModels.custom] : suggestedModels[settings.provider])
 
   useEffect(() => () => requestRef.current?.abort(), [])
 
@@ -98,6 +102,11 @@ export function SettingsModal({
     }
     onChange(next)
   }
+
+  const updateWorkflow = (patch: Partial<LlmWorkflowSettings>) => updateLlm({
+    ...settings,
+    workflowByProvider: { ...settings.workflowByProvider, [settings.provider]: { ...workflow, ...patch } },
+  })
 
   const checkProvider = async (action: 'list' | 'images' | 'test') => {
     requestRef.current?.abort()
@@ -287,8 +296,7 @@ export function SettingsModal({
                 label="Model ID"
                 value={settings.model}
                 placeholder={settings.provider === 'custom' ? 'Enter a model ID' : defaultModels[settings.provider]}
-                options={models ?? (settings.provider === 'custom' && settings.baseUrl === customEndpoints[0].url ?
-                  [defaultModels.custom] : suggestedModels[settings.provider])}
+                options={textModels}
                 onChange={model => updateLlm({ ...settings, model })}
               />
               <div className="flex flex-wrap gap-2">
@@ -301,6 +309,37 @@ export function SettingsModal({
                   {pending === 'test' ? 'Testing Model…' : 'Test Model'}
                 </button>
               </div>
+
+              <details className="text-xs">
+                <summary className="cursor-pointer py-1 font-medium">Workflow models</summary>
+                <div className="space-y-3 pt-2">
+                  <label className="flex items-center gap-2">
+                    <input type="checkbox" checked={workflow?.enabled === true}
+                      onChange={event => updateWorkflow({ enabled: event.target.checked })} />
+                    Plan tasks and select MCP tools with an LLM
+                  </label>
+                  {workflow?.enabled && (
+                    <>
+                      <ModelIdPicker key={`${settings.provider}-planner`} label="Planning model ID"
+                        value={workflow.plannerModel ?? ''} placeholder="Use the main model" options={textModels}
+                        onChange={plannerModel => updateWorkflow({ plannerModel })} />
+                      <label className="flex items-center gap-2">
+                        <input type="checkbox" checked={workflow.suggestionsEnabled !== false}
+                          onChange={event => updateWorkflow({ suggestionsEnabled: event.target.checked })} />
+                        Generate follow-up suggestions
+                      </label>
+                      {workflow.suggestionsEnabled !== false && (
+                        <ModelIdPicker key={`${settings.provider}-suggestions`} label="Suggestions model ID"
+                          value={workflow.suggestionsModel ?? ''} placeholder="Use the main model" options={textModels}
+                          onChange={suggestionsModel => updateWorkflow({ suggestionsModel })} />
+                      )}
+                      <p style={{ color: 'var(--text-secondary)' }}>
+                        These roles use the selected provider and may add a request each. The main model writes the result and calls the selected tools.
+                      </p>
+                    </>
+                  )}
+                </div>
+              </details>
 
               <details className="text-xs">
                 <summary className="cursor-pointer py-1 font-medium">Image generation</summary>
