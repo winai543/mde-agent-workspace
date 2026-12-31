@@ -199,20 +199,123 @@ mde-document mde-inline-code code {
   animation: pulse-dot 1.4s ease-in-out infinite;
 }
 
+.email-print-frame {
+  position: fixed;
+  top: 0;
+  left: -1000px;
+  width: 800px;
+  height: 1px;
+  border: 0;
+  pointer-events: none;
+}
+
 @media print {
-  .no-print {
+  @page {
+    margin: 12mm;
+  }
+
+  .no-print,
+  .workspace-body > :not(.workspace-print-content),
+  #root dialog {
     display: none !important;
   }
+
   html,
   body,
-  #root {
+  #root,
+  .app-shell,
+  .app-split,
+  .workspace-container,
+  .workspace-panel,
+  .workspace-body,
+  .workspace-print-content,
+  .workspace-print-content .mde-workspace-surface {
+    display: block !important;
+    position: static !important;
+    width: auto !important;
+    min-width: 0 !important;
+    max-width: none !important;
     height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
     overflow: visible !important;
-    background: #ffffff !important;
-  }
-  section {
+    margin: 0 !important;
+    padding: 0 !important;
     border: 0 !important;
-    height: auto !important;
+    background: transparent !important;
+  }
+
+  .workspace-print-content .mde-workspace-surface > mde-document {
+    --mde-panel: #ffffff;
+    --mde-border: #d8dce0;
+    --mde-heading: #171a1f;
+    --mde-text: #23272e;
+    --mde-muted: #4c5560;
+    --mde-accent: #096764;
+    --mde-tint: #e3f1ef;
+    --mde-size: 10.5pt;
+    --mde-leading: 1.5;
+    --mde-chart-print-details: none;
+    color-scheme: light;
+    padding: 0 !important;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+
+  .workspace-print-content :is(h1, h2, h3, h4, summary) {
+    break-after: avoid;
+  }
+
+  .workspace-print-content :is(p, li) {
+    orphans: 3;
+    widows: 3;
+  }
+
+  .workspace-print-content :is(tr, mde-ui-chart, mde-ui-kpi, mde-ui-panel:has(> mde-ui-chart), figure) {
+    break-inside: avoid;
+  }
+
+  .workspace-print-content thead {
+    display: table-header-group;
+  }
+
+  .workspace-print-content :is(table, th, td) {
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .workspace-print-content :is(.mde-ui-data-table, mde-table, .mde-table, mde-tabs, .mde-tabs, mde-mermaid, .mde-mermaid, pre) {
     overflow: visible !important;
+  }
+
+  .workspace-print-content :is(pre, mde-code-block, .mde-code-block) {
+    max-height: none !important;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .workspace-print-content :is(mde-code-block, .mde-code-block) code {
+    white-space: inherit;
+  }
+
+  .workspace-print-content :is(mde-tabs, .mde-tabs) > [role="tablist"],
+  .workspace-print-content :is(mde-heading, .mde-heading, mde-inline-code, .mde-inline-code, mde-table, .mde-table) button,
+  .workspace-print-content .mde-sort {
+    display: none !important;
+  }
+
+  .workspace-print-content :is(mde-document, article.mde-document) :is(mde-tab, .mde-tab)[hidden] {
+    display: block !important;
+  }
+
+  .workspace-print-content img {
+    max-width: 100%;
+    max-height: 80vh;
+    height: auto;
+  }
+
+  .workspace-print-image {
+    border-radius: 0;
   }
 }

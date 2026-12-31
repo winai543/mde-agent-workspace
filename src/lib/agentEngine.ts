@@ -1,3 +1,7 @@
+import { createLlmClient, readLlmText, toolRequestRejected } from './llmClient.ts'
+import { geminiParts, imageExtension, imageMessageContent, MAX_ATTACHMENTS } from './images.ts'
+import { generateLlmImages } from './llmImages.ts'
+import { getImageModel } from './llmSettings.ts'
 import type {
   AgentMode,
   AgentPlanItem,
@@ -735,121 +739,6 @@ function extractStreamingPreview(raw: string): { summaryDraft: string; artifactD
   return { summaryDraft, artifactDraft }
 }
 
-async function streamOpenAiCompatible(
-  url: string,
-  headers: Record<string, string>,
-  body: Record<string, unknown>,
-  onDelta: (fullText: string) => void,
-  signal?: AbortSignal,
-): Promise<string> {
-  const res = await fetch(url, {
-    method: 'POST',
-    headers,
-    signal,
-    body: JSON.stringify({ ...body, stream: true }),
-  })
-  if (!res.ok) {
-    throw new Error(`LLM API Error (HTTP ${res.status}). Check provider settings.`)
-  }
-
-  const contentType = res.headers.get('content-type') || ''
-  if (!contentType.includes('text/event-stream') || !res.body) {
-    const data = await res.json()
-    const text = data?.choices?.[0]?.message?.content || ''
-    onDelta(text)
-    return text
-  }
-
-  const reader = res.body.getReader()
-  const decoder = new TextDecoder()
-  let buffer = ''
-  let full = ''
-
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buffer += decoder.decode(value, { stream: true })
-    const lines = buffer.split('\n')
-    buffer = lines.pop() ?? ''
-
-    for (const line of lines) {
-      const trimmed = line.trim()
-      if (!trimmed.startsWith('data:')) continue
-      const payload = trimmed.slice(5).trim()
-      if (payload === '[DONE]') continue
-      try {
-        const json = JSON.parse(payload)
-        const delta = json?.choices?.[0]?.delta?.content
-        if (typeof delta === 'string') {
-          full += delta
-          onDelta(full)
-        }
-      } catch {
-        // ignore partial SSE JSON
-      }
-    }
-  }
-  return full
-}
-
-async function streamGemini(
-  model: string,
-  apiKey: string,
-  systemPrompt: string,
-  contents: Array<{ role: string; parts: Array<{ text: string }> }>,
-  onDelta: (fullText: string) => void,
-  signal?: AbortSignal,
-): Promise<string> {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-    signal,
-    body: JSON.stringify({
-      system_instruction: { parts: [{ text: systemPrompt }] },
-      contents,
-    }),
-  })
-  if (!res.ok) {
-    throw new Error(`Gemini API Error (HTTP ${res.status}). Check provider settings.`)
-  }
-  if (!res.body) return ''
-
-  const reader = res.body.getReader()
-  const decoder = new TextDecoder()
-  let buffer = ''
-  let full = ''
-
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buffer += decoder.decode(value, { stream: true })
-    const lines = buffer.split('\n')
-    buffer = lines.pop() ?? ''
-
-    for (const line of lines) {
-      const trimmed = line.trim()
-      if (!trimmed.startsWith('data:')) continue
-      const payload = trimmed.slice(5).trim()
-      try {
-        const json = JSON.parse(payload)
-        const parts = json?.candidates?.[0]?.content?.parts
-        if (Array.isArray(parts)) {
-          for (const p of parts) {
-            if (typeof p?.text === 'string') {
-              full += p.text
-              onDelta(full)
-            }
-          }
-        }
-      } catch {
-        // ignore partial SSE JSON
-      }
-    }
-  }
-  return full
-}
-
 async function runExternalLlmAgent(
   prompt: string,
   mode: AgentMode,
@@ -865,8 +754,9 @@ async function runExternalLlmAgent(
     mcpServers = [],
     sessions = [],
   } = context
+  const { format, model, request, generate } = createLlmClient(settings, signal)
   const artifactId = currentArtifact?.id ?? makeId('art')
-  const activeTools = getActiveMcpTools(mcpServers)
+  const activeTools = settings.llmTools === false ? [] : getActiveMcpTools(mcpServers)
   const toolMap = new Map(activeTools.map((entry) => [entry.qualifiedName, entry]))
   const recalledFacts = mcpServers.some(s => s.id === 'workspace-memory-mcp' && s.enabled && s.status === 'connected')
     ? recallMemoryFacts(prompt)
@@ -884,7 +774,7 @@ async function runExternalLlmAgent(
     },
     {
       id: 'p-2',
-      label: `Reason & invoke MCP tools (${settings.model || settings.provider})`,
+      label: `Generate response (${model})`,
       done: false,
     },
     {
@@ -921,7 +811,7 @@ async function runExternalLlmAgent(
   const attachmentContext =
     attachments.length > 0
       ? `[Attached Files]\n${attachments
-          .map((f) => `--- File: ${f.name} ---\n${f.content.slice(0, 5000)}`)
+          .map((f) => f.image ? `--- Image: ${f.name} ---` : `--- File: ${f.name} ---\n${f.content.slice(0, 5000)}`)
           .join('\n\n')}\n\n`
       : ''
 
@@ -930,7 +820,21 @@ async function runExternalLlmAgent(
     : ''
 
   const userTurnText = `${memoryContext}${attachmentContext}${artifactContext}[Mode: ${mode}]\n${prompt}`
-  const recentHistory = history.slice(-8).filter((m) => m.content.trim().length > 0)
+  const currentImages = attachments.flatMap(attachment => attachment.image ? [attachment.image] : [])
+  let remainingImages = Math.max(0, MAX_ATTACHMENTS - currentImages.length)
+  const seenImages = new Set(currentImages.map(image => image.base64))
+  const recentHistory = history.slice(-8).filter(message => message.content.trim())
+    .reverse().map(message => {
+      const images = []
+      for (const attachment of message.attachments ?? []) {
+        const image = attachment.image
+        if (!image || !remainingImages || seenImages.has(image.base64)) continue
+        images.push(image)
+        seenImages.add(image.base64)
+        remainingImages--
+      }
+      return { ...message, images }
+    }).reverse()
 
   let lastUiEmit = 0
   const handleStreamDelta = (fullText: string) => {
@@ -953,266 +857,182 @@ async function runExternalLlmAgent(
     }
   }
 
-  let rawText = ''
-  const MAX_TOOL_TURNS = 4
+  const tools = activeTools.map(({ qualifiedName, tool }) => ({
+    name: qualifiedName,
+    description: tool.description || tool.name,
+    parameters: tool.inputSchema,
+  }))
+  const maxToolTurns = 4
 
-  if (settings.provider === 'gemini') {
-    const model = settings.model || 'gemini-2.5-flash'
-    const contents: Array<Record<string, unknown>> = [
-      ...recentHistory.map((m) => ({
-        role: m.role === 'assistant' ? 'model' : 'user',
-        parts: [{ text: m.content }],
-      })),
-      { role: 'user', parts: [{ text: userTurnText }] },
-    ]
+  const showToolFallback = () => {
+    steps.push({
+      id: makeId('step'), kind: 'mcp', title: 'Provider rejected tool calling',
+      detail: 'Continuing with text generation. You can turn off MCP tool calls in Settings.',
+      status: 'error', startedAt: Date.now(), finishedAt: Date.now(),
+    })
+    callbacks.onStepUpdate([...steps])
+  }
 
-    const geminiTools =
-      activeTools.length > 0
-        ? [
-            {
-              functionDeclarations: activeTools.map(({ qualifiedName, tool }) => ({
-                name: qualifiedName,
-                description: tool.description || tool.name,
-                parameters: {
-                  type: 'OBJECT',
-                  properties: Object.fromEntries(
-                    Object.entries(tool.inputSchema?.properties ?? {}).map(([k, v]) => [
-                      k,
-                      {
-                        type: (v.type || 'string').toUpperCase(),
-                        description: v.description || '',
-                      },
-                    ]),
-                  ),
-                },
-              })),
-            },
-          ]
-        : undefined
+  const callTool = async (name: string, args: unknown) => {
+    signal?.throwIfAborted()
+    const entry = toolMap.get(name)
+    const step: AgentStep = {
+      id: makeId('step'),
+      kind: 'mcp',
+      title: entry ? `MCP: ${entry.tool.name}` : `Tool: ${name}`,
+      detail: entry ? `Server: ${entry.server.name}` : 'External tool call',
+      command: `mcp.call ${entry ? `${entry.server.id}::${entry.tool.name}` : name}`,
+      mcpServer: entry?.server.name,
+      mcpTool: entry?.tool.name ?? name,
+      status: 'running',
+      startedAt: Date.now(),
+    }
+    steps.push(step)
+    callbacks.onStepUpdate([...steps])
 
-    // ReAct Tool-Calling Loop for Gemini
-    if (geminiTools) {
-      for (let turn = 0; turn < MAX_TOOL_TURNS; turn++) {
-        const res = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': settings.apiKey },
-            signal,
-            body: JSON.stringify({
-              system_instruction: { parts: [{ text: effectiveSystemPrompt }] },
-              contents,
-              tools: geminiTools,
-            }),
-          },
-        )
-        if (!res.ok) break
-        const data = await res.json()
-        const candidateParts: Array<{ text?: string; functionCall?: { name: string; args?: Record<string, unknown> } }> =
-          data?.candidates?.[0]?.content?.parts ?? []
-        const fnCalls = candidateParts.filter((p) => p.functionCall)
-
-        if (fnCalls.length === 0) {
-          rawText = candidateParts.map((p) => p.text || '').join('\n')
-          break
-        }
-
-        contents.push({ role: 'model', parts: candidateParts })
-        const responseParts: Array<Record<string, unknown>> = []
-
-        for (const callPart of fnCalls) {
-          const fc = callPart.functionCall!
-          const entry = toolMap.get(fc.name)
-          const mcpStep: AgentStep = {
-            id: makeId('step'),
-            kind: 'mcp',
-            title: entry ? `MCP: ${entry.tool.name}` : `Tool: ${fc.name}`,
-            detail: entry ? `Server: ${entry.server.name}` : 'External tool call',
-            command: `mcp.call ${entry ? `${entry.server.id}::${entry.tool.name}` : fc.name}`,
-            mcpServer: entry?.server.name,
-            mcpTool: entry?.tool.name ?? fc.name,
-            status: 'running',
-            startedAt: Date.now(),
-          }
-          steps.push(mcpStep)
-          callbacks.onStepUpdate([...steps])
-
-          const toolRes = entry
-            ? await executeMcpTool(
-                entry.server,
-                entry.tool.name,
-                fc.args ?? {},
-                { activeArtifact: currentArtifact, sessions, theme: settings.theme },
-                signal,
-              )
-            : { ok: false, content: `Tool ${fc.name} not found` }
-
-          mcpStep.status = toolRes.ok ? 'done' : 'error'
-          mcpStep.finishedAt = Date.now()
-          mcpStep.output = toolRes.content
-          callbacks.onStepUpdate([...steps])
-
-          responseParts.push({
-            functionResponse: {
-              name: fc.name,
-              response: { result: toolRes.content },
-            },
-          })
-        }
-        contents.push({ role: 'user', parts: responseParts })
+    let parsedArgs = args
+    if (typeof args === 'string') {
+      try {
+        parsedArgs = JSON.parse(args)
+      } catch {
+        parsedArgs = null
       }
     }
+    const validArgs = parsedArgs && typeof parsedArgs === 'object' && !Array.isArray(parsedArgs)
+    const result = !entry ? { ok: false, content: `Tool ${name} not found` } :
+      !validArgs ? { ok: false, content: 'Tool arguments must be a JSON object.' } :
+        await executeMcpTool(entry.server, entry.tool.name, parsedArgs as Record<string, unknown>,
+          { activeArtifact: currentArtifact, sessions, theme: settings.theme }, signal)
 
-    if (!rawText) {
-      const streamStep: AgentStep = {
-        id: makeId('step'),
-        kind: 'write',
-        title: 'Generate response & MDE artifact (Streaming)',
-        detail: `Model: ${model}`,
-        command: `gemini.stream --model ${model}`,
-        status: 'running',
-        startedAt: Date.now(),
-        artifactId,
+    step.status = result.ok ? 'done' : 'error'
+    step.finishedAt = Date.now()
+    step.output = result.content
+    callbacks.onStepUpdate([...steps])
+    return result.content
+  }
+
+  let rawText = ''
+  let finalBody: Record<string, unknown>
+
+  if (format === 'gemini') {
+    const contents: Array<Record<string, unknown>> = [
+      ...recentHistory.map((message) => ({
+        role: message.role === 'assistant' ? 'model' : 'user',
+        parts: geminiParts(message.content, message.images),
+      })),
+      { role: 'user', parts: geminiParts(userTurnText, currentImages) },
+    ]
+    const declarations = tools.map(({ name, description, parameters }) => ({
+      name,
+      description,
+      ...(Object.keys(parameters.properties ?? {}).length ? {
+        parameters: {
+          ...parameters,
+          type: 'OBJECT',
+          properties: Object.fromEntries(Object.entries(parameters.properties).map(([key, value]) => [
+            key, { ...value, type: (value.type || 'string').toUpperCase() },
+          ])),
+        },
+      } : {}),
+    }))
+    const body = { systemInstruction: { parts: [{ text: effectiveSystemPrompt }] }, contents }
+    const geminiTools = [{ functionDeclarations: declarations }]
+    finalBody = body
+
+    for (let turn = 0; turn < maxToolTurns && tools.length; turn++) {
+      const response = await request({ ...body, tools: geminiTools }, false)
+      if (await toolRequestRejected(response, turn === 0)) {
+        showToolFallback()
+        break
       }
-      steps.push(streamStep)
-      callbacks.onStepUpdate([...steps])
-      rawText = await streamGemini(
-        model,
-        settings.apiKey,
-        effectiveSystemPrompt,
-        contents as Array<{ role: string; parts: Array<{ text: string }> }>,
-        handleStreamDelta,
-        signal,
-      )
-      streamStep.status = 'done'
-      streamStep.finishedAt = Date.now()
-      streamStep.output = `Streamed ${rawText.length} characters.`
-      callbacks.onStepUpdate([...steps])
+      const data = await response.json()
+      rawText = readLlmText(format, data)
+      const parts: Array<{ functionCall?: { id?: string; name: string; args?: unknown } }> =
+        data.candidates?.[0]?.content?.parts ?? []
+      const calls = parts.flatMap(part => part.functionCall ? [part.functionCall] : [])
+      if (!calls.length) break
+
+      rawText = ''
+      // Gemini requires the original model parts, including thought signatures, in tool follow-ups.
+      contents.push({ role: 'model', parts })
+      const results = []
+      for (const { id, name, args } of calls) {
+        results.push({
+          functionResponse: { ...(id ? { id } : {}), name, response: { result: await callTool(name, args ?? {}) } },
+        })
+      }
+      contents.push({ role: 'user', parts: results })
+      finalBody = { ...body, tools: geminiTools, toolConfig: { functionCallingConfig: { mode: 'NONE' } } }
     }
   } else {
-    const baseUrl =
-      settings.provider === 'openai'
-        ? 'https://api.openai.com/v1'
-        : (settings.baseUrl || 'http://localhost:11434/v1').replace(/\/+$/, '')
-    const model = settings.model || (settings.provider === 'openai' ? 'gpt-4o-mini' : 'llama3.2')
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      ...(settings.apiKey ? { Authorization: `Bearer ${settings.apiKey}` } : {}),
-    }
-
-    const messages: Array<Record<string, unknown>> = [
-      { role: 'system', content: effectiveSystemPrompt },
-      ...recentHistory.map((m) => ({ role: m.role, content: m.content })),
-      { role: 'user', content: userTurnText },
+    const historyItems = [
+      ...recentHistory.map(({ role, content, images }) => ({ role, content: imageMessageContent(format, content, images) })),
+      { role: 'user', content: imageMessageContent(format, userTurnText, currentImages) },
     ]
+    const responses = format === 'responses'
+    const messages: Array<Record<string, unknown>> = responses ? historyItems :
+      [{ role: 'system', content: effectiveSystemPrompt }, ...historyItems]
+    const body = responses ? { instructions: effectiveSystemPrompt, input: messages } : { messages }
+    const wireTools = tools.map(tool => responses ?
+      { type: 'function', ...tool, strict: false } : { type: 'function', function: tool })
+    finalBody = body
 
-    const openAiTools =
-      activeTools.length > 0
-        ? activeTools.map(({ qualifiedName, tool }) => ({
-            type: 'function',
-            function: {
-              name: qualifiedName,
-              description: tool.description || tool.name,
-              parameters: tool.inputSchema,
-            },
-          }))
-        : undefined
-
-    // ReAct Tool-Calling Loop for OpenAI / Custom OpenAI-Compatible
-    if (openAiTools) {
-      for (let turn = 0; turn < MAX_TOOL_TURNS; turn++) {
-        const res = await fetch(`${baseUrl}/chat/completions`, {
-          method: 'POST',
-          headers,
-          signal,
-          body: JSON.stringify({ model, messages, tools: openAiTools, tool_choice: 'auto' }),
-        })
-        if (!res.ok) break // Fallback to plain streaming if model doesn't support tools
-        const data = await res.json()
-        const msg = data?.choices?.[0]?.message
-        const toolCalls: Array<{ id: string; function: { name: string; arguments: string } }> =
-          msg?.tool_calls ?? []
-
-        if (toolCalls.length === 0) {
-          rawText = msg?.content || ''
-          break
-        }
-
-        messages.push(msg)
-
-        for (const tc of toolCalls) {
-          const entry = toolMap.get(tc.function.name)
-          let parsedArgs: Record<string, unknown> = {}
-          try {
-            parsedArgs = tc.function.arguments ? JSON.parse(tc.function.arguments) : {}
-          } catch {
-            parsedArgs = {}
-          }
-
-          const mcpStep: AgentStep = {
-            id: makeId('step'),
-            kind: 'mcp',
-            title: entry ? `MCP: ${entry.tool.name}` : `Tool: ${tc.function.name}`,
-            detail: entry ? `Server: ${entry.server.name}` : 'External tool call',
-            command: `mcp.call ${entry ? `${entry.server.id}::${entry.tool.name}` : tc.function.name}`,
-            mcpServer: entry?.server.name,
-            mcpTool: entry?.tool.name ?? tc.function.name,
-            status: 'running',
-            startedAt: Date.now(),
-          }
-          steps.push(mcpStep)
-          callbacks.onStepUpdate([...steps])
-
-          const toolRes = entry
-            ? await executeMcpTool(
-                entry.server,
-                entry.tool.name,
-                parsedArgs,
-                { activeArtifact: currentArtifact, sessions, theme: settings.theme },
-                signal,
-              )
-            : { ok: false, content: `Tool ${tc.function.name} not found` }
-
-          mcpStep.status = toolRes.ok ? 'done' : 'error'
-          mcpStep.finishedAt = Date.now()
-          mcpStep.output = toolRes.content
-          callbacks.onStepUpdate([...steps])
-
-          messages.push({
-            role: 'tool',
-            tool_call_id: tc.id,
-            content: toolRes.content,
-          })
-        }
+    for (let turn = 0; turn < maxToolTurns && tools.length; turn++) {
+      const response = await request({
+        ...body,
+        tools: wireTools,
+        ...(responses ? { include: ['reasoning.encrypted_content'] } : {}),
+      }, false)
+      if (await toolRequestRejected(response, turn === 0)) {
+        showToolFallback()
+        break
       }
-    }
+      const data = await response.json()
+      rawText = readLlmText(format, data)
+      const message = data.choices?.[0]?.message
+      const output = data.output ?? []
+      const calls: Array<{ id: string; name: string; args: unknown }> = responses ?
+        output.filter((item: { type: string }) => item.type === 'function_call')
+          .map(({ call_id, name, arguments: args }: { call_id: string; name: string; arguments: string }) =>
+            ({ id: call_id, name, args })) :
+        (message?.tool_calls ?? []).map(({ id, function: fn }: {
+          id: string; function: { name: string; arguments: string }
+        }) => ({ id, name: fn.name, args: fn.arguments }))
+      if (!calls.length) break
 
-    if (!rawText) {
-      const streamStep: AgentStep = {
-        id: makeId('step'),
-        kind: 'write',
-        title: 'Generate response & MDE artifact (Streaming)',
-        detail: `Model: ${model}`,
-        command: `llm.stream --model ${model}`,
-        status: 'running',
-        startedAt: Date.now(),
-        artifactId,
+      rawText = ''
+      if (responses) messages.push(...output)
+      else messages.push(message)
+      for (const { id, name, args } of calls) {
+        const result = await callTool(name, args)
+        messages.push(responses ? { type: 'function_call_output', call_id: id, output: result } :
+          { role: 'tool', tool_call_id: id, content: result })
       }
-      steps.push(streamStep)
-      callbacks.onStepUpdate([...steps])
-
-      rawText = await streamOpenAiCompatible(
-        `${baseUrl}/chat/completions`,
-        headers,
-        { model, messages },
-        handleStreamDelta,
-        signal,
-      )
-      streamStep.status = 'done'
-      streamStep.finishedAt = Date.now()
-      streamStep.output = `Streamed ${rawText.length} characters.`
-      callbacks.onStepUpdate([...steps])
+      if (responses) finalBody = { ...body, tools: wireTools, tool_choice: 'none', include: ['reasoning.encrypted_content'] }
     }
+  }
+
+  if (!rawText.trim()) {
+    const step: AgentStep = {
+      id: makeId('step'),
+      kind: 'write',
+      title: 'Generate response & MDE artifact',
+      detail: `Model: ${model}`,
+      command: `llm.generate --model ${model}`,
+      status: 'running',
+      startedAt: Date.now(),
+      artifactId,
+    }
+    steps.push(step)
+    callbacks.onStepUpdate([...steps])
+    rawText = await generate(finalBody, handleStreamDelta, () => {
+      step.detail = `Model: ${model} · Retrying with streaming off`
+      callbacks.onStepUpdate([...steps])
+    })
+    step.status = 'done'
+    step.finishedAt = Date.now()
+    step.output = `Received ${rawText.length} characters.`
+    callbacks.onStepUpdate([...steps])
   }
 
   if (!rawText.trim()) throw new Error('The model returned an empty response.')
@@ -1260,61 +1080,6 @@ async function runExternalLlmAgent(
   callbacks.onSummaryUpdate(parsed.summary, false)
 }
 
-export async function testLlmConnection(
-  settings: AgentSettings,
-): Promise<{ ok: boolean; message: string }> {
-  if (settings.provider === 'builtin') {
-    return { ok: true, message: 'Built-in Autonomous Engine is ready with no API key required.' }
-  }
-
-  try {
-    if (settings.provider === 'gemini') {
-      if (!settings.apiKey.trim()) {
-        return { ok: false, message: 'Please enter a Gemini API key first.' }
-      }
-      const model = settings.model || 'gemini-2.5-flash'
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': settings.apiKey },
-        body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'Reply OK' }] }] }),
-      })
-      if (!res.ok) {
-        return { ok: false, message: `Connection failed (HTTP ${res.status}).` }
-      }
-      return { ok: true, message: `Connected to Gemini (${model}) successfully.` }
-    }
-
-    const baseUrl =
-      settings.provider === 'openai'
-        ? 'https://api.openai.com/v1'
-        : (settings.baseUrl || 'http://localhost:11434/v1').replace(/\/+$/, '')
-    const model = settings.model || (settings.provider === 'openai' ? 'gpt-4o-mini' : 'llama3.2')
-
-    const res = await fetch(`${baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(settings.apiKey ? { Authorization: `Bearer ${settings.apiKey}` } : {}),
-      },
-      body: JSON.stringify({
-        model,
-        max_tokens: 8,
-        messages: [{ role: 'user', content: 'Reply OK' }],
-      }),
-    })
-    if (!res.ok) {
-      return { ok: false, message: `Connection failed (HTTP ${res.status}).` }
-    }
-    return { ok: true, message: `Connected to ${model} successfully.` }
-  } catch (err) {
-    return {
-      ok: false,
-      message: `Network error: ${err instanceof Error ? err.message : 'Unknown error'}`,
-    }
-  }
-}
-
 export async function runAgentTask(
   prompt: string,
   mode: AgentMode,
@@ -1323,12 +1088,36 @@ export async function runAgentTask(
   signal?: AbortSignal,
   context: AgentRunContext = {},
 ): Promise<void> {
-  if (settings.provider !== 'builtin') {
-    if (settings.provider !== 'custom' && !settings.apiKey.trim()) {
-      throw new Error('Enter your API key in Settings or select the built-in provider.')
+  const references = context.attachments?.flatMap(attachment => attachment.image ? [attachment.image] : []) ?? []
+  if (mode === 'image') {
+    const step: AgentStep = {
+      id: makeId('step'), kind: 'write', title: references.length ? 'Render with reference images' : 'Render image',
+      detail: getImageModel(settings), status: 'running', startedAt: Date.now(),
     }
+    callbacks.onStepUpdate([step])
+    const notes = context.attachments?.filter(file => !file.image)
+      .map(file => `--- ${file.name} ---\n${file.content.slice(0, 5000)}`).join('\n\n')
+    const instructions = [prompt, notes, settings.systemPrompt.trim()].filter(Boolean).join('\n\n')
+    const { images } = await generateLlmImages(settings, instructions, references, signal)
+    signal?.throwIfAborted()
+    const label = references.length ? 'Image edit' : 'Generated image'
+    images.forEach((image, index) => {
+      const id = makeId('img')
+      const suffix = images.length === 1 ? '' : `-${index + 1}`
+      callbacks.onArtifactUpdate({
+        id, title: `${label}${images.length === 1 ? '' : ` ${index + 1}`}`, filename: `image-${id.slice(4)}${suffix}.${imageExtension(image)}`,
+        category: 'image', markdown: '', image, updatedAt: Date.now(),
+      })
+      step.artifactId = id
+    })
+    callbacks.onStepUpdate([{ ...step, status: 'done', finishedAt: Date.now() }])
+    callbacks.onSummaryUpdate(images.length === 1 ? 'Image ready in the Workspace.' : `${images.length} images ready in the Workspace.`, false)
+    return
+  }
+  if (settings.provider !== 'builtin') {
     await runExternalLlmAgent(prompt, mode, settings, context, callbacks, signal)
   } else {
+    if (references.length) throw new Error('Connect a vision-capable model in Settings to read attached images.')
     await runBuiltinAgent(prompt, mode, context, callbacks, signal)
   }
 }

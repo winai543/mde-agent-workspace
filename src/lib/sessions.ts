@@ -1,4 +1,31 @@
 import type { TaskSession } from '../types'
+import { imageByteSize, isRasterImage, MAX_ATTACHMENT_BYTES } from './images.ts'
+
+export function openSessionStore() {
+  return new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open('mde-agent-workspace', 1)
+    request.onupgradeneeded = () => request.result.createObjectStore('workspace')
+    request.onsuccess = () => resolve(request.result)
+    request.onerror = () => reject(request.error)
+  })
+}
+
+export function readStoredSessions(db: IDBDatabase) {
+  return new Promise<unknown>((resolve, reject) => {
+    const request = db.transaction('workspace').objectStore('workspace').get('sessions')
+    request.onsuccess = () => resolve(request.result)
+    request.onerror = () => reject(request.error)
+  })
+}
+
+export function writeStoredSessions(db: IDBDatabase, sessions: TaskSession[]) {
+  return new Promise<void>((resolve, reject) => {
+    const transaction = db.transaction('workspace', 'readwrite')
+    transaction.oncomplete = () => resolve()
+    transaction.onabort = () => reject(transaction.error)
+    transaction.objectStore('workspace').put(sessions, 'sessions')
+  })
+}
 
 export function restoreSessions(input: unknown): TaskSession[] {
   if (!Array.isArray(input)) return []
@@ -22,9 +49,17 @@ export function restoreSessions(input: unknown): TaskSession[] {
   }).map(session => ({
     ...session,
     status: session.status === 'running' ? 'error' : session.status,
+    artifacts: session.artifacts.flatMap(artifact => {
+      if (artifact.category === 'image') return isRasterImage(artifact.image) ? [artifact] : []
+      return artifact.image ? [{ ...artifact, image: undefined }] : [artifact]
+    }),
     messages: session.messages.map(message => ({
       ...message,
       isStreaming: false,
+      attachments: message.attachments?.map(file => ({
+        ...file,
+        image: isRasterImage(file.image) && imageByteSize(file.image) <= MAX_ATTACHMENT_BYTES ? file.image : undefined,
+      })),
       steps: message.steps?.map(step => step.status === 'running'
         ? { ...step, status: 'error' as const, output: 'Interrupted before completion.' }
         : step),

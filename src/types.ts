@@ -7,6 +7,7 @@ export type AgentMode =
   | 'presentation'
   | 'demo'
   | 'email'
+  | 'image'
 
 export type ToolKind =
   | 'plan'
@@ -77,8 +78,9 @@ export interface Artifact {
   id: string
   title: string
   filename: string
-  category: 'dashboard' | 'presentation' | 'report' | 'architecture' | 'demo' | 'email'
+  category: 'dashboard' | 'presentation' | 'report' | 'architecture' | 'demo' | 'email' | 'image'
   markdown: string
+  image?: RasterImage
   updatedAt: number
   diagnosticsCount?: number
 }
@@ -89,6 +91,12 @@ export interface AttachedFile {
   size: number
   type: string
   content: string
+  image?: RasterImage
+}
+
+export interface RasterImage {
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp'
+  base64: string
 }
 
 export interface ChatMessage {
@@ -97,7 +105,7 @@ export interface ChatMessage {
   content: string
   createdAt: number
   mode?: AgentMode
-  attachments?: Array<{ id: string; name: string; size: number }>
+  attachments?: Array<Pick<AttachedFile, 'id' | 'name' | 'size' | 'image'>>
   plan?: AgentPlanItem[]
   steps?: AgentStep[]
   artifactIds?: string[]
@@ -124,6 +132,12 @@ export interface AgentSettings {
   apiKey: string
   baseUrl: string
   model: string
+  modelsByProvider?: Partial<Record<LlmProvider, string>>
+  imageModelsByProvider?: Partial<Record<LlmProvider, string>>
+  geminiApiVersion?: 'v1' | 'v1beta'
+  openaiApiMode?: 'chat' | 'responses'
+  llmStreaming?: boolean
+  llmTools?: boolean
   systemPrompt: string
   theme: MdeTheme
   allowDemos: boolean

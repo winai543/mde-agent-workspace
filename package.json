@@ -1,5 +1,5 @@
 {
-  "name": "mde-chat-ai-agent",
+  "name": "mde-agent-workspace",
   "version": "1.0.0",
   "private": true,
   "type": "module",
@@ -12,10 +12,11 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-strip-types --test",
-    "check": "npm test && npm run build"
+    "check": "npm test && npm run build",
+    "postinstall": "node scripts/restore-domutils-export.mjs"
   },
   "dependencies": {
-    "@winai/mde": "^1.1.0",
+    "@winai/mde": "^1.1.1",
     "lucide-react": "^0.475.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
@@ -32,5 +33,25 @@
   "engines": {
     "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "overrides": {
+    "cheerio": {
+      "parse5": "8.1.1",
+      "parse5-htmlparser2-tree-adapter": {
+        "parse5": "8.1.1"
+      },
+      "parse5-parser-stream": {
+        "parse5": "8.1.1"
+      }
+    },
+    "css-what": "8.1.0",
+    "domutils": "4.1.2",
+    "mermaid": {
+      "katex": "0.19.6"
+    },
+    "mjml-cli": {
+      "glob": "15.0.20",
+      "minimatch": "11.0.31"
+    }
+  }
 }

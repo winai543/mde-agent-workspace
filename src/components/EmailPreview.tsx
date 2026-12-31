@@ -96,7 +96,7 @@ export function EmailPreview({ source, filename, theme }: EmailPreviewProps) {
     <div className="flex h-full flex-col">
       {/* Compact Single-Row Email Toolbar */}
       <div
-        className="flex items-center justify-between gap-2 border-b px-3 py-1.5"
+        className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-1.5"
         style={{
           backgroundColor: 'var(--bg-subtle)',
           borderColor: 'var(--border-hairline)',
@@ -146,6 +146,7 @@ export function EmailPreview({ source, filename, theme }: EmailPreviewProps) {
                 type="button"
                 onClick={() => setViewport('desktop')}
                 title="Desktop (660px)"
+                aria-pressed={viewport === 'desktop'}
                 className="rounded-md p-1 transition-colors"
                 style={{
                   backgroundColor: viewport === 'desktop' ? 'var(--accent-soft)' : 'transparent',
@@ -158,6 +159,7 @@ export function EmailPreview({ source, filename, theme }: EmailPreviewProps) {
                 type="button"
                 onClick={() => setViewport('mobile')}
                 title="Mobile (375px)"
+                aria-pressed={viewport === 'mobile'}
                 className="rounded-md p-1 transition-colors"
                 style={{
                   backgroundColor: viewport === 'mobile' ? 'var(--accent-soft)' : 'transparent',
@@ -298,21 +300,27 @@ export function EmailPreview({ source, filename, theme }: EmailPreviewProps) {
         style={{ backgroundColor: 'var(--bg-canvas)' }}
       >
         {subView === 'rendered' && (
-          <div className="flex justify-center p-3 sm:p-4">
-            <div
-              className="w-full overflow-hidden rounded-xl border bg-white shadow-sm transition-all duration-200"
-              style={{
-                maxWidth: viewport === 'mobile' ? '375px' : '660px',
-                borderColor: 'var(--border-hairline)',
-              }}
-            >
-              <iframe
-                title={`Email preview: ${compiled.meta.title}`}
-                srcDoc={compiled.html}
-                sandbox="allow-popups allow-popups-to-escape-sandbox"
-                className="block w-full border-0"
-                style={{ minHeight: '680px', height: '78vh' }}
-              />
+          <div
+            role="region"
+            aria-label="Email preview. Scroll horizontally on narrow screens."
+            tabIndex={0}
+            className="overflow-x-auto focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--accent)]"
+          >
+            <div className="flex w-max min-w-full justify-center p-3 sm:p-4">
+              <div
+                className="shrink-0 overflow-hidden rounded-xl border bg-white shadow-sm"
+                style={{
+                  borderColor: 'var(--border-hairline)',
+                }}
+              >
+                <iframe
+                  title={`Email preview: ${compiled.meta.title}`}
+                  srcDoc={compiled.html}
+                  sandbox="allow-popups allow-popups-to-escape-sandbox"
+                  className="block border-0"
+                  style={{ width: viewport === 'mobile' ? 375 : 660, minHeight: 680, height: '78vh' }}
+                />
+              </div>
             </div>
           </div>
         )}

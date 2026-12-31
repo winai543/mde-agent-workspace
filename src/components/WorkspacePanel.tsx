@@ -12,6 +12,7 @@ import {
   FolderOpen,
   Loader2,
   Mail,
+  Paperclip,
   Maximize2,
   Minimize2,
   Plus,
@@ -24,11 +25,14 @@ import type { DirectiveDiagnostic } from '@winai/mde'
 import type { AgentStep, Artifact, MdeTheme } from '../types'
 import { MdeRenderer } from './MdeRenderer'
 import { EmailPreview } from './EmailPreview'
+import { OptionPicker } from './OptionPicker'
+import { imageByteSize, imageDataUrl } from '../lib/images'
 import {
   exportAsHtml,
   exportAsMarkdown,
   exportAsMjml,
   exportCompiledEmailHtml,
+  printCompiledEmail,
   validateMde,
 } from '../lib/mde'
 
@@ -46,6 +50,7 @@ interface WorkspacePanelProps {
   onChangeTab: (tab: WorkspaceTab) => void
   onSelectArtifact: (id: string) => void
   onUpdateArtifactMarkdown: (id: string, markdown: string) => void
+  onAttachImage: (artifact: Artifact) => void
   onCreateArtifact: (title: string, filename: string, markdown: string) => void
   onToggleMaximize: () => void
   onClose: () => void
@@ -64,24 +69,26 @@ export function WorkspacePanel({
   onSelectArtifact,
   onUpdateArtifactMarkdown,
   onCreateArtifact,
+  onAttachImage,
   onToggleMaximize,
   onClose,
 }: WorkspacePanelProps) {
   const [copied, setCopied] = useState(false)
+  const [exportingHtml, setExportingHtml] = useState(false)
+  const [printing, setPrinting] = useState(false)
   const [exportNotice, setExportNotice] = useState<string | null>(null)
-  const [replayIndex, setReplayIndex] = useState<number | null>(null)
+  const [replay, setReplay] = useState<{ artifactId: string; stepId: string } | null>(null)
 
   const activeArtifact =
     artifacts.find((a) => a.id === activeArtifactId) ??
     artifacts[artifacts.length - 1] ??
     null
 
-  const displayedMarkdown = useMemo(() => {
-    if (replayIndex !== null && steps[replayIndex]?.snapshotMarkdown) {
-      return steps[replayIndex].snapshotMarkdown!
-    }
-    return activeArtifact?.markdown ?? ''
-  }, [activeArtifact, replayIndex, steps])
+  const replayIndex = replay && replay.artifactId === activeArtifact?.id
+    ? steps.findIndex(step => step.id === replay.stepId && step.snapshotMarkdown !== undefined)
+    : -1
+  const replayStep = steps[replayIndex]
+  const displayedMarkdown = replayStep?.snapshotMarkdown ?? activeArtifact?.markdown ?? ''
 
   const diagnostics: DirectiveDiagnostic[] = useMemo(() => {
     if (!displayedMarkdown) return []
@@ -89,10 +96,11 @@ export function WorkspacePanel({
   }, [displayedMarkdown])
 
   const isEmailArtifact = activeArtifact?.category === 'email'
+  const activeImage = activeArtifact?.image
   const effectiveTab: WorkspaceTab =
     isEmailArtifact && tab === 'preview'
       ? 'email'
-      : !isEmailArtifact && tab === 'email'
+      : (!isEmailArtifact && tab === 'email') || (activeImage && tab === 'source')
         ? 'preview'
         : tab
 
@@ -103,16 +111,40 @@ export function WorkspacePanel({
     setTimeout(() => setCopied(false), 1600)
   }
 
+  const handlePrint = async () => {
+    if (!activeArtifact) return
+    if (!isEmailArtifact) {
+      window.print()
+      return
+    }
+    setPrinting(true)
+    setExportNotice(null)
+    try {
+      await printCompiledEmail(displayedMarkdown, activeArtifact.title, theme)
+    } catch (error) {
+      setExportNotice(error instanceof Error ? error.message : 'Could not print the email.')
+    } finally {
+      setPrinting(false)
+    }
+  }
+
   const handleExportMd = (art: Artifact) => {
     exportAsMarkdown(art.markdown, art.filename)
     setExportNotice(`Downloaded ${art.filename}`)
     setTimeout(() => setExportNotice(null), 2400)
   }
 
-  const handleExportHtml = (art: Artifact) => {
-    exportAsHtml(art.markdown, art.title, art.filename, theme)
-    setExportNotice(`Exported HTML for "${art.title}"`)
-    setTimeout(() => setExportNotice(null), 2400)
+  const handleExportHtml = async (art: Artifact) => {
+    setExportingHtml(true)
+    try {
+      await exportAsHtml(art.markdown, art.title, art.filename, theme, allowDemos)
+      setExportNotice(`Exported HTML for "${art.title}"`)
+      setTimeout(() => setExportNotice(null), 2400)
+    } catch (error) {
+      setExportNotice(`HTML export failed: ${error instanceof Error ? error.message : 'Unknown error'}`)
+    } finally {
+      setExportingHtml(false)
+    }
   }
 
   const handleExportMjml = async (art: Artifact) => {
@@ -142,7 +174,7 @@ export function WorkspacePanel({
   }
 
   const handleTaskToggle = (detail: { line: number; checked: boolean }) => {
-    if (!activeArtifact || replayIndex !== null) return
+    if (!activeArtifact || replayStep !== undefined) return
     const lines = activeArtifact.markdown.split('\n')
     const idx = detail.line - 1
     if (idx < 0 || idx >= lines.length) return
@@ -160,16 +192,16 @@ export function WorkspacePanel({
     isEmailArtifact
       ? { id: 'email', label: 'Email', icon: Mail }
       : { id: 'preview', label: 'Preview', icon: Eye },
-    { id: 'source', label: 'Source', icon: Code2, badge: diagnostics.length || undefined },
+    ...(activeImage ? [] : [{ id: 'source' as const, label: 'Source', icon: Code2, badge: diagnostics.length || undefined }]),
     { id: 'log', label: 'Log', icon: Terminal, badge: steps.length || undefined },
-    { id: 'files', label: 'Files', icon: FolderOpen, badge: artifacts.length > 1 ? artifacts.length : undefined },
+    { id: 'files', label: 'Files', icon: FolderOpen, badge: artifacts.length },
   ]
 
   const lineCount = displayedMarkdown ? displayedMarkdown.split('\n').length : 0
 
   return (
     <section
-      className="flex h-full flex-col border-l transition-all"
+      className="workspace-panel flex h-full flex-col border-l transition-all"
       style={{
         backgroundColor: 'var(--bg-surface)',
         borderColor: 'var(--border-hairline)',
@@ -223,7 +255,7 @@ export function WorkspacePanel({
                 >
                   <Icon className="h-3.5 w-3.5 shrink-0" />
                   <span>{label}</span>
-                  {badge !== undefined && badge > 0 && (
+                  {badge !== undefined && (
                     <span
                       className="rounded-full px-1 text-[10px] font-semibold leading-tight"
                       style={{
@@ -244,24 +276,18 @@ export function WorkspacePanel({
         {/* Right: Artifact Switcher (if multiple) + Validation Pill + Quick Actions */}
         <div className="flex shrink-0 items-center gap-1">
           {artifacts.length > 1 && (
-            <select
-              value={activeArtifact?.id ?? ''}
-              onChange={(e) => {
-                setReplayIndex(null)
-                onSelectArtifact(e.target.value)
-              }}
-              className="hidden max-w-[140px] truncate rounded-md border px-1.5 py-1 text-[11px] font-medium outline-none xl:block"
-              style={{
-                backgroundColor: 'var(--bg-subtle)',
-                borderColor: 'var(--border-hairline)',
-              }}
-            >
-              {artifacts.map((art) => (
-                <option key={art.id} value={art.id}>
-                  {art.filename}
-                </option>
-              ))}
-            </select>
+            <div className="hidden max-w-36 xl:block">
+              <OptionPicker
+                label="Workspace file"
+                compact
+                value={activeArtifact?.id ?? ''}
+                options={artifacts.map(artifact => ({ id: artifact.id, label: artifact.filename }))}
+                onChange={(id) => {
+                  setReplay(null)
+                  onSelectArtifact(id)
+                }}
+              />
+            </div>
           )}
 
           {activeArtifact && (
@@ -299,12 +325,14 @@ export function WorkspacePanel({
               </button>
               <button
                 type="button"
-                onClick={() => window.print()}
+                onClick={handlePrint}
+                disabled={printing}
                 title="Print or Save as PDF"
+                aria-label="Print or Save as PDF"
                 className="rounded-md p-1.5 transition-colors hover:bg-[var(--bg-hover)]"
                 style={{ color: 'var(--text-muted)' }}
               >
-                <Printer className="h-3.5 w-3.5" />
+                {printing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Printer className="h-3.5 w-3.5" />}
               </button>
             </>
           )}
@@ -334,7 +362,8 @@ export function WorkspacePanel({
       {/* Export Notice Banner */}
       {exportNotice && (
         <div
-          className="flex items-center justify-between border-b px-3 py-1.5 text-xs font-medium"
+          role="status"
+          className="no-print flex items-center justify-between border-b px-3 py-1.5 text-xs font-medium"
           style={{
             backgroundColor: 'var(--accent-soft)',
             color: 'var(--accent-ink)',
@@ -348,33 +377,54 @@ export function WorkspacePanel({
         </div>
       )}
 
-      {/* Body */}
-      <div className="flex-1 overflow-y-auto">
-        {effectiveTab === 'preview' && (
-          <div className="p-4 sm:p-6">
-            {replayIndex !== null && (
-              <div
-                className="mb-3 flex items-center justify-between rounded-xl border px-3 py-1.5 text-xs"
-                style={{
-                  backgroundColor: 'var(--bg-subtle)',
-                  borderColor: 'var(--border-hairline)',
-                }}
-              >
-                <span>
-                  Replaying step {replayIndex + 1}: <strong>{steps[replayIndex]?.title}</strong>
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setReplayIndex(null)}
-                  className="font-semibold underline"
-                  style={{ color: 'var(--accent)' }}
-                >
-                  Back to latest
-                </button>
-              </div>
-            )}
+      {replayStep && (
+        <div className="no-print flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2 text-xs">
+          <span role="status">
+            Replaying step {replayIndex + 1}: <strong>{replayStep.title}</strong>
+          </span>
+          <button
+            type="button"
+            onClick={() => setReplay(null)}
+            className="shrink-0 font-semibold text-[var(--accent-ink)] underline"
+          >
+            Back to latest
+          </button>
+        </div>
+      )}
 
-            {displayedMarkdown ? (
+      {/* Body */}
+      <div className="workspace-body flex-1 overflow-y-auto">
+        {(activeArtifact || effectiveTab === 'preview') && (
+          <div className={`workspace-print-content p-4 sm:p-6 ${effectiveTab === 'preview' ? '' : 'hidden'}`}>
+            {activeImage && activeArtifact ? (
+              <figure className="space-y-3">
+                <img
+                  src={imageDataUrl(activeImage)}
+                  alt={activeArtifact.title}
+                  className="workspace-print-image mx-auto block max-h-[70dvh] max-w-full rounded-xl object-contain"
+                />
+                <figcaption className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="break-all" style={{ color: 'var(--text-muted)' }}>{activeArtifact.filename}</span>
+                  <div className="no-print flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onAttachImage(activeArtifact)}
+                      disabled={isRunning}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                    >
+                      <Paperclip className="h-3.5 w-3.5" /> Attach to chat
+                    </button>
+                    <a
+                      href={imageDataUrl(activeImage)}
+                      download={activeArtifact.filename}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 hover:bg-[var(--bg-hover)]"
+                    >
+                      <Download className="h-3.5 w-3.5" /> Download image
+                    </a>
+                  </div>
+                </figcaption>
+              </figure>
+            ) : displayedMarkdown ? (
               <MdeRenderer
                 source={displayedMarkdown}
                 theme={theme}
@@ -435,11 +485,11 @@ export function WorkspacePanel({
             <textarea
               value={displayedMarkdown}
               onChange={(e) => {
-                if (activeArtifact && replayIndex === null) {
+                if (activeArtifact && !replayStep) {
                   onUpdateArtifactMarkdown(activeArtifact.id, e.target.value)
                 }
               }}
-              readOnly={!activeArtifact || replayIndex !== null}
+              readOnly={!activeArtifact || replayStep !== undefined}
               spellCheck={false}
               placeholder="MDE Markdown source..."
               className="w-full flex-1 resize-none bg-transparent p-4 font-mono text-xs leading-relaxed outline-none"
@@ -534,6 +584,7 @@ export function WorkspacePanel({
               <button
                 type="button"
                 onClick={() => {
+                  setReplay(null)
                   const num = artifacts.length + 1
                   onCreateArtifact(
                     `New Document ${num}`,
@@ -569,6 +620,7 @@ export function WorkspacePanel({
                     const file = e.target.files?.[0]
                     if (!file) return
                     const text = await file.text()
+                    setReplay(null)
                     onCreateArtifact(file.name.replace(/\.[^.]+$/, ''), file.name, text)
                     onChangeTab('preview')
                     e.target.value = ''
@@ -600,12 +652,13 @@ export function WorkspacePanel({
                           className="mt-0.5 font-mono text-[11px]"
                           style={{ color: 'var(--text-muted)' }}
                         >
-                          {art.filename} · {(art.markdown.length / 1024).toFixed(1)} KB
+                          {art.filename} · {((art.image ? imageByteSize(art.image) : art.markdown.length) / 1024).toFixed(1)} KB
                         </div>
                       </div>
                       <button
                         type="button"
                         onClick={() => {
+                          setReplay(null)
                           onSelectArtifact(art.id)
                           onChangeTab(isArtEmail ? 'email' : 'preview')
                         }}
@@ -619,55 +672,66 @@ export function WorkspacePanel({
                       </button>
                     </div>
 
-                    <div className="flex flex-wrap gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => handleExportMd(art)}
-                        className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors hover:border-[var(--accent)]"
-                        style={{
-                          backgroundColor: 'var(--bg-surface)',
-                          borderColor: 'var(--border-hairline)',
-                        }}
+                    {art.image ? (
+                      <a
+                        href={imageDataUrl(art.image)}
+                        download={art.filename}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 text-xs hover:bg-[var(--bg-hover)]"
                       >
-                        <FileText className="h-3 w-3" />
-                        .md
-                      </button>
-                      {isArtEmail ? (
-                        <>
+                        <Download className="h-3.5 w-3.5" /> Download image
+                      </a>
+                    ) : (
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleExportMd(art)}
+                          className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors hover:border-[var(--accent)]"
+                          style={{
+                            backgroundColor: 'var(--bg-surface)',
+                            borderColor: 'var(--border-hairline)',
+                          }}
+                        >
+                          <FileText className="h-3 w-3" />
+                          .md
+                        </button>
+                        {isArtEmail ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handleExportMjml(art)}
+                              className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors hover:border-[var(--accent)]"
+                              style={{
+                                backgroundColor: 'var(--bg-surface)',
+                                borderColor: 'var(--border-hairline)',
+                              }}
+                            >
+                              <Mail className="h-3 w-3" />
+                              .mjml
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleExportEmailHtml(art)}
+                              className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold text-white transition-opacity hover:opacity-90"
+                              style={{ backgroundColor: 'var(--accent)' }}
+                            >
+                              <Download className="h-3 w-3" />
+                              Email .html
+                            </button>
+                          </>
+                        ) : (
                           <button
                             type="button"
-                            onClick={() => handleExportMjml(art)}
-                            className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors hover:border-[var(--accent)]"
-                            style={{
-                              backgroundColor: 'var(--bg-surface)',
-                              borderColor: 'var(--border-hairline)',
-                            }}
-                          >
-                            <Mail className="h-3 w-3" />
-                            .mjml
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleExportEmailHtml(art)}
+                            onClick={() => handleExportHtml(art)}
+                            disabled={exportingHtml}
                             className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold text-white transition-opacity hover:opacity-90"
                             style={{ backgroundColor: 'var(--accent)' }}
                           >
                             <Download className="h-3 w-3" />
-                            Email .html
+                            {exportingHtml ? 'Preparing HTML…' : 'Standalone .html'}
                           </button>
-                        </>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => handleExportHtml(art)}
-                          className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold text-white transition-opacity hover:opacity-90"
-                          style={{ backgroundColor: 'var(--accent)' }}
-                        >
-                          <Download className="h-3 w-3" />
-                          Standalone .html
-                        </button>
-                      )}
-                    </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )
               })
@@ -691,7 +755,7 @@ export function WorkspacePanel({
           <div className="flex flex-1 items-center gap-1">
             {steps.map((s, idx) => {
               const selected =
-                replayIndex === idx || (replayIndex === null && idx === steps.length - 1)
+                replayIndex === idx || (!replayStep && idx === steps.length - 1)
               return (
                 <button
                   key={s.id}
@@ -699,12 +763,18 @@ export function WorkspacePanel({
                   title={`${idx + 1}. ${s.title}`}
                   onClick={() => {
                     if (idx === steps.length - 1) {
-                      setReplayIndex(null)
-                    } else if (s.snapshotMarkdown) {
-                      setReplayIndex(idx)
-                    } else {
-                      onChangeTab('log')
+                      setReplay(null)
+                      return
                     }
+                    const artifact = s.artifactId
+                      ? artifacts.find(item => item.id === s.artifactId)
+                      : activeArtifact
+                    if (s.snapshotMarkdown === undefined || !artifact) {
+                      onChangeTab('log')
+                      return
+                    }
+                    onSelectArtifact(artifact.id)
+                    setReplay({ artifactId: artifact.id, stepId: s.id })
                   }}
                   className="h-1.5 flex-1 rounded-full transition-all"
                   style={{
@@ -719,7 +789,7 @@ export function WorkspacePanel({
             })}
           </div>
           <span className="shrink-0 font-mono text-[10px]" style={{ color: 'var(--text-muted)' }}>
-            {replayIndex !== null ? `${replayIndex + 1}/${steps.length}` : 'Live'}
+            {replayStep !== undefined ? `${replayIndex + 1}/${steps.length}` : 'Live'}
           </span>
         </div>
       )}

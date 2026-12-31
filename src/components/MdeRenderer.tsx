@@ -3,6 +3,11 @@ import type { DirectiveDiagnostic, RenderEnvironment } from '@winai/mde'
 import { getMdeEngine } from '../lib/mde'
 import type { MdeTheme } from '../types'
 
+const workspacePrintRules = {
+  'mde-table': '.table-toolbar { display: none !important; } .table-viewport { overflow: visible !important; }',
+  'mde-ui-dashboard': '.data-api button, .controls button { display: none !important; }',
+}
+
 interface MdeRendererProps {
   source: string
   theme: MdeTheme
@@ -45,6 +50,16 @@ export function MdeRenderer({
         taskStorageKey: taskStorageKey || undefined,
         env,
       })
+      if (variant === 'workspace') {
+        for (const [selector, rules] of Object.entries(workspacePrintRules)) {
+          for (const component of el.querySelectorAll(selector)) {
+            if (!component.shadowRoot) continue
+            const style = document.createElement('style')
+            style.textContent = `@media print { ${rules} }`
+            component.shadowRoot.append(style)
+          }
+        }
+      }
       if (onDiagnosticsRef.current) {
         onDiagnosticsRef.current(env.diagnostics ?? [])
       }
@@ -71,7 +86,7 @@ export function MdeRenderer({
       el.removeEventListener('mde-task-change', handleTaskChange)
       engine.unmount(el)
     }
-  }, [source, theme, allowDemos, anchorPrefix, taskStorageKey])
+  }, [source, theme, allowDemos, anchorPrefix, taskStorageKey, variant])
 
   return (
     <div

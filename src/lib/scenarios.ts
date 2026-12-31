@@ -907,7 +907,7 @@ Click **Run demo** in the **Workspace** panel on the right to adjust team size, 
   if (mode === 'email' || /email|mjml|newsletter|announcement|release/.test(lower)) {
     return {
       category: 'email',
-      artifactTitle: 'Product Release Email (MJML)',
+      artifactTitle: 'Product Release Email',
       filename: 'release-v2-email.md',
       plan: [
         'Configure YAML front matter for Subject, Preview Text & Web URL',

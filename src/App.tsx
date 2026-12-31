@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  ArrowUp,
   BarChart3,
   Check,
   Copy,
   FileCode2,
+  ImageIcon,
   Layers,
   Mail,
   PanelLeftOpen,
@@ -15,9 +15,6 @@ import {
   RotateCcw,
   Settings,
   Sparkles,
-  Square,
-  Wand2,
-  X,
 } from 'lucide-react'
 import type {
   AgentMode,
@@ -30,9 +27,11 @@ import type {
   MdeTheme,
   TaskSession,
 } from './types'
-import { restoreSessions } from './lib/sessions'
+import { openSessionStore, readStoredSessions, restoreSessions, writeStoredSessions } from './lib/sessions'
+import { imageByteSize, imageDataUrl, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, readRasterFile } from './lib/images'
 import { STARTER_TASKS } from './lib/scenarios'
 import { runAgentTask } from './lib/agentEngine'
+import { getLlmModel } from './lib/llmSettings'
 import { downloadFile } from './lib/mde'
 import {
   getActiveMcpTools,
@@ -45,6 +44,7 @@ import { MdeRenderer } from './components/MdeRenderer'
 import { WorkspacePanel, type WorkspaceTab } from './components/WorkspacePanel'
 import { SettingsModal } from './components/SettingsModal'
 import { McpModal } from './components/McpModal'
+import { TaskComposer } from './components/TaskComposer'
 
 const SESSIONS_STORAGE_KEY = 'mde-agent-sessions-v1'
 const SETTINGS_STORAGE_KEY = 'mde-agent-settings-v1'
@@ -59,15 +59,6 @@ const DEFAULT_SETTINGS: AgentSettings = {
   allowDemos: true,
   showDiagnostics: true,
 }
-
-const MODE_OPTIONS: Array<{ id: AgentMode; label: string }> = [
-  { id: 'auto', label: 'Auto Agent' },
-  { id: 'dashboard', label: 'Dashboard' },
-  { id: 'presentation', label: 'Slides' },
-  { id: 'research', label: 'Architecture & Docs' },
-  { id: 'demo', label: 'Interactive Demo' },
-  { id: 'email', label: 'Email (MJML)' },
-]
 
 function loadSessions(): TaskSession[] {
   try {
@@ -97,10 +88,11 @@ const STARTER_ICONS = {
 }
 
 export default function App() {
-  const [sessions, setSessions] = useState<TaskSession[]>(loadSessions)
+  const [sessions, setSessions] = useState<TaskSession[]>([])
+  const [sessionStore, setSessionStore] = useState<{ db: IDBDatabase | null } | null>(null)
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null)
   const [settings, setSettings] = useState<AgentSettings>(loadSettings)
-  const [sidebarOpen, setSidebarOpen] = useState(true)
+  const [sidebarOpen, setSidebarOpen] = useState(() => window.matchMedia('(min-width: 768px)').matches)
   const [workspaceOpen, setWorkspaceOpen] = useState(false)
   const [workspaceMaximized, setWorkspaceMaximized] = useState(false)
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('preview')
@@ -113,13 +105,17 @@ export default function App() {
   const [saveFailed, setSaveFailed] = useState(false)
   const [prompt, setPrompt] = useState('')
   const [mode, setMode] = useState<AgentMode>('auto')
-  const [attachments, setAttachments] = useState<AttachedFile[]>([])
+  const [{ attachments, attachmentNotice }, setAttachmentState] = useState<{
+    attachments: AttachedFile[]
+    attachmentNotice: string
+  }>({ attachments: [], attachmentNotice: '' })
   const [isDraggingFile, setIsDraggingFile] = useState(false)
 
   const abortRef = useRef<AbortController | null>(null)
   const messagesEndRef = useRef<HTMLDivElement | null>(null)
   const splitContainerRef = useRef<HTMLDivElement | null>(null)
   const attachInputRef = useRef<HTMLInputElement | null>(null)
+  const attachmentGeneration = useRef(0)
 
   const activeSession =
     sessions.find((s) => s.id === activeSessionId) ?? null
@@ -130,15 +126,63 @@ export default function App() {
     document.documentElement.setAttribute('data-app-theme', settings.theme)
   }, [settings.theme])
 
-  // Persist sessions & settings
   useEffect(() => {
-    try {
-      localStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify(sessions))
-      setSaveFailed(false)
-    } catch {
-      setSaveFailed(true)
+    let cancelled = false
+    let db: IDBDatabase | null = null
+    const load = async () => {
+      try {
+        db = await openSessionStore()
+        if (cancelled) {
+          db.close()
+          return
+        }
+        const stored = await readStoredSessions(db)
+        if (cancelled) return
+        setSessions(stored === undefined ? loadSessions() : restoreSessions(stored))
+        setSessionStore({ db })
+      } catch {
+        db?.close()
+        if (!cancelled) {
+          setSessions(loadSessions())
+          setSessionStore({ db: null })
+        }
+      }
     }
-  }, [sessions])
+    void load()
+    return () => {
+      cancelled = true
+      db?.close()
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!sessionStore) return
+    const { db } = sessionStore
+    let superseded = false
+    const save = async () => {
+      try {
+        if (db) {
+          await writeStoredSessions(db, sessions)
+          try {
+            localStorage.removeItem(SESSIONS_STORAGE_KEY)
+          } catch {
+            // IndexedDB already holds the sessions.
+          }
+        } else {
+          localStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify(sessions))
+        }
+        if (!superseded) setSaveFailed(false)
+      } catch {
+        if (!superseded) setSaveFailed(true)
+      }
+    }
+    const timer = sessions.some(session => session.status === 'running') ? setTimeout(save, 250) : undefined
+    if (timer === undefined) void save()
+    return () => {
+      superseded = true
+      clearTimeout(timer)
+    }
+  }, [sessions, sessionStore])
 
   useEffect(() => {
     try {
@@ -160,6 +204,7 @@ export default function App() {
   // Keyboard shortcuts: Cmd/Ctrl+K (New Task), Cmd/Ctrl+. (Toggle Workspace)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || document.querySelector('dialog[open]')) return
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault()
         handleNewTask()
@@ -206,37 +251,99 @@ export default function App() {
     abortRef.current = null
   }
 
-  const handleAttachFiles = async (fileList: FileList | null) => {
-    if (!fileList || fileList.length === 0) return
-    const next: AttachedFile[] = []
-    for (const file of Array.from(fileList).slice(0, 4)) {
-      if (file.size > 2 * 1024 * 1024) continue
-      const content = await file.text()
-      next.push({
-        id: `att-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-        name: file.name,
-        size: file.size,
-        type: file.type || 'text/plain',
-        content,
-      })
-    }
-    if (next.length > 0) {
-      setAttachments((prev) => [...prev, ...next].slice(0, 4))
-    }
+  const clearAttachments = () => {
+    attachmentGeneration.current += 1
+    setAttachmentState({ attachments: [], attachmentNotice: '' })
   }
 
-  const handleSubmit = async (customPrompt?: string, customMode?: AgentMode) => {
-    const activeAttachments = customPrompt ? [] : attachments
+  const removeAttachment = (id: string) => {
+    setAttachmentState(current => ({
+      attachments: current.attachments.filter(file => file.id !== id),
+      attachmentNotice: '',
+    }))
+  }
+
+  const handleAttachFiles = async (fileList: FileList | null) => {
+    const files = Array.from(fileList ?? [])
+    if (files.length === 0) return
+
+    const generation = attachmentGeneration.current
+    const added: AttachedFile[] = []
+    const oversized: string[] = []
+    const unreadable: string[] = []
+    const unsupportedImages: string[] = []
+    let overLimit = 0
+
+    for (const file of files) {
+      if (attachmentGeneration.current !== generation) return
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        oversized.push(file.name)
+        continue
+      }
+      if (added.length >= MAX_ATTACHMENTS) {
+        overLimit += 1
+        continue
+      }
+      const isImage = file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|svg|heic|heif|tiff?|avif)$/i.test(file.name)
+      try {
+        const image = isImage ? await readRasterFile(file) : undefined
+        added.push({
+          id: `att-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+          name: file.name,
+          size: file.size,
+          type: image?.mimeType ?? (file.type || 'text/plain'),
+          content: isImage ? '' : await file.text(),
+          ...(image ? { image } : {}),
+        })
+      } catch {
+        if (isImage) unsupportedImages.push(file.name)
+        else unreadable.push(file.name)
+      }
+    }
+
+    if (attachmentGeneration.current !== generation) return
+    setAttachmentState(current => {
+      const available = MAX_ATTACHMENTS - current.attachments.length
+      const skipped = overLimit + Math.max(0, added.length - available)
+      const messages: string[] = []
+      if (oversized.length) messages.push(`Over the 2 MB per-file limit: ${oversized.join(', ')}.`)
+      if (unsupportedImages.length) messages.push(`Use a valid PNG, JPEG, or WebP image for ${unsupportedImages.join(', ')}.`)
+      if (unreadable.length) messages.push(`Could not read: ${unreadable.join(', ')}.`)
+      if (skipped) messages.push(`${skipped} ${skipped === 1 ? 'file was' : 'files were'} skipped. Maximum ${MAX_ATTACHMENTS} attachments per message.`)
+      return {
+        attachments: [...current.attachments, ...added.slice(0, available)],
+        attachmentNotice: messages.join(' '),
+      }
+    })
+  }
+
+  const handleSubmit = async (customPrompt?: string, customMode?: AgentMode, retryAttachments?: AttachedFile[]) => {
+    const activeAttachments = retryAttachments ?? (customPrompt ? [] : attachments)
+    const selectedMode = customMode ?? mode
     const text =
       (customPrompt ?? prompt).trim() ||
-      (activeAttachments.length > 0
-        ? `Analyze attached file(s): ${activeAttachments.map((f) => f.name).join(', ')}`
+      (activeAttachments.length > 0 && selectedMode !== 'image'
+        ? `Analyze the attached files: ${activeAttachments.map((f) => f.name).join(', ')}`
         : '')
-    if (!text || isRunning) return
+    if (isRunning) return
+    if (!text) {
+      if (selectedMode === 'image') setAttachmentState(current => ({
+        ...current, attachmentNotice: 'Describe the image you want to create or how to edit the reference.',
+      }))
+      return
+    }
+    if (settings.provider === 'builtin' && (selectedMode === 'image' || activeAttachments.some(file => file.image))) {
+      setSettingsOpen(true)
+      setAttachmentState(current => ({
+        ...current,
+        attachmentNotice: 'Choose a provider with a vision or image generation model to use images.',
+      }))
+      return
+    }
 
-    const selectedMode = customMode ?? mode
+    setMode(selectedMode)
     setPrompt('')
-    if (!customPrompt) setAttachments([])
+    if (!customPrompt) clearAttachments()
 
     let sessionId = activeSessionId
     const now = Date.now()
@@ -248,7 +355,7 @@ export default function App() {
       mode: selectedMode,
       attachments:
         activeAttachments.length > 0
-          ? activeAttachments.map(({ id, name, size }) => ({ id, name, size }))
+          ? activeAttachments.map(({ id, name, size, image }) => ({ id, name, size, ...(image ? { image } : {}) }))
           : undefined,
     }
     const assistantMsgId = `msg-a-${now + 1}`
@@ -325,9 +432,8 @@ export default function App() {
             }))
           },
           onArtifactUpdate: (artifact: Artifact) => {
-            if (artifact.category === 'email') {
-              setWorkspaceTab('email')
-            }
+            if (artifact.category === 'email') setWorkspaceTab('email')
+            if (artifact.category === 'image') setWorkspaceTab('preview')
             updateSession(targetSessionId, (s) => {
               const exists = s.artifacts.some((a) => a.id === artifact.id)
               const artifacts = exists
@@ -365,7 +471,7 @@ export default function App() {
         },
         controller.signal,
         {
-          currentArtifact: currentActiveArtifact,
+          currentArtifact: currentActiveArtifact?.category === 'image' ? null : currentActiveArtifact,
           history: priorHistory,
           attachments: activeAttachments,
           mcpServers,
@@ -411,21 +517,27 @@ export default function App() {
 
   const handleNewTask = () => {
     handleStop()
-    setAttachments([])
+    clearAttachments()
     setActiveSessionId(null)
     setWorkspaceOpen(false)
     setWorkspaceMaximized(false)
     setPrompt('')
+    if (!window.matchMedia('(min-width: 768px)').matches) setSidebarOpen(false)
   }
 
   const handleSelectSession = (id: string) => {
     if (id !== activeSessionId) {
       handleStop()
       setPrompt('')
-      setAttachments([])
+      clearAttachments()
     }
     setActiveSessionId(id)
     const found = sessions.find((s) => s.id === id)
+    if (id !== activeSessionId && found) {
+      const lastUserMessage = found.messages.slice().reverse().find(message => message.role === 'user')
+      setMode(lastUserMessage?.mode ?? found.mode ?? 'auto')
+    }
+    if (!window.matchMedia('(min-width: 768px)').matches) setSidebarOpen(false)
     if (found && found.artifacts.length > 0) {
       const currentArt =
         found.artifacts.find((a) => a.id === found.activeArtifactId) ??
@@ -441,7 +553,7 @@ export default function App() {
     setSessions((prev) => prev.filter((s) => s.id !== id))
     if (activeSessionId === id) {
       handleStop()
-      setAttachments([])
+      clearAttachments()
       setActiveSessionId(null)
       setWorkspaceOpen(false)
     }
@@ -502,7 +614,7 @@ export default function App() {
   const handleClearAllSessions = () => {
     handleStop()
     setSessions([])
-    setAttachments([])
+    clearAttachments()
     setActiveSessionId(null)
     setWorkspaceOpen(false)
   }
@@ -511,7 +623,29 @@ export default function App() {
     if (!activeSession || isRunning) return
     const lastUser = [...activeSession.messages].reverse().find((m) => m.role === 'user')
     if (!lastUser) return
-    handleSubmit(lastUser.content, lastUser.mode ?? activeSession.mode)
+    const images = lastUser.attachments?.flatMap(file => file.image ? [{
+      ...file, type: file.image.mimeType, content: '',
+    }] : []) ?? []
+    handleSubmit(lastUser.content, lastUser.mode ?? activeSession.mode, images)
+  }
+
+  const handleAttachImage = (artifact: Artifact) => {
+    const image = artifact.image
+    if (!image) return
+    const size = imageByteSize(image)
+    setAttachmentState(current => {
+      if (current.attachments.some(file => file.id === artifact.id)) return current
+      if (size > MAX_ATTACHMENT_BYTES || current.attachments.length >= MAX_ATTACHMENTS) {
+        const attachmentNotice = size > MAX_ATTACHMENT_BYTES ?
+          'This image exceeds 2 MB. Download and resize it before attaching it.' :
+          `You can attach up to ${MAX_ATTACHMENTS} files per message.`
+        return { ...current, attachmentNotice }
+      }
+      return { attachments: [...current.attachments, {
+        id: artifact.id, name: artifact.filename, size, type: image.mimeType, content: '', image,
+      }], attachmentNotice: '' }
+    })
+    setWorkspaceOpen(false)
   }
 
   const handleInspectStep = (step: AgentStep) => {
@@ -520,7 +654,8 @@ export default function App() {
         ...s,
         activeArtifactId: step.artifactId!,
       }))
-      setWorkspaceTab(step.snapshotMarkdown ? 'preview' : 'log')
+      const artifact = activeSession.artifacts.find(item => item.id === step.artifactId)
+      setWorkspaceTab(step.snapshotMarkdown || artifact?.category === 'image' ? 'preview' : 'log')
     } else {
       setWorkspaceTab('log')
     }
@@ -547,21 +682,44 @@ export default function App() {
       null
     : null
 
+  const composerProps = {
+    prompt,
+    mode,
+    attachments,
+    notice: attachmentNotice,
+    onPrompt: setPrompt,
+    onMode: setMode,
+    onAttach: () => attachInputRef.current?.click(),
+    onRemove: removeAttachment,
+    onSubmit: () => { void handleSubmit() },
+    onStop: handleStop,
+  }
+
+  if (!sessionStore) return <div role="status" className="p-5 text-sm">Loading workspace…</div>
+
   return (
     <div
-      className="flex h-screen w-screen overflow-hidden"
+      className="app-shell flex h-dvh w-screen overflow-hidden"
       style={{
         backgroundColor: 'var(--bg-canvas)',
         color: 'var(--text-primary)',
       }}
     >
       {saveFailed && (
-        <div role="alert" className="fixed top-2 left-1/2 z-50 -translate-x-1/2 rounded bg-red-800 p-3 text-sm text-white">
+        <div role="alert" className="no-print fixed top-2 left-1/2 z-50 -translate-x-1/2 rounded bg-red-800 p-3 text-sm text-white">
           Browser storage unavailable or full. Export a backup before closing this tab.
         </div>
       )}
       {/* Left Sidebar */}
-      <div className="no-print h-full">
+      {sidebarOpen && (
+        <button
+          type="button"
+          aria-label="Close sidebar"
+          onClick={() => setSidebarOpen(false)}
+          className="no-print fixed inset-0 z-40 bg-black/35 md:hidden"
+        />
+      )}
+      <div className="no-print fixed inset-y-0 left-0 z-50 h-full md:static">
         <Sidebar
           sessions={sessions}
           activeSessionId={activeSessionId}
@@ -585,7 +743,7 @@ export default function App() {
         ref={attachInputRef}
         type="file"
         multiple
-        accept=".md,.markdown,.txt,.csv,.json,.ts,.tsx,.js,.jsx,.py,.html,.css,.yml,.yaml"
+        accept=".md,.markdown,.txt,.csv,.json,.ts,.tsx,.js,.jsx,.py,.html,.css,.yml,.yaml,.png,.jpg,.jpeg,.webp"
         className="hidden"
         onChange={(e) => {
           handleAttachFiles(e.target.files)
@@ -596,7 +754,7 @@ export default function App() {
       {/* Main Content + Live Workspace Split */}
       <div
         ref={splitContainerRef}
-        className={`relative flex min-w-0 flex-1 overflow-hidden ${isResizing ? 'select-none' : ''}`}
+        className={`app-split relative flex min-w-0 flex-1 overflow-hidden ${isResizing ? 'select-none' : ''}`}
       >
         {/* Chat Column (supports Drag-and-Drop file upload) */}
         {!workspaceMaximized && (
@@ -620,7 +778,7 @@ export default function App() {
                 <div className="text-center">
                   <Paperclip className="mx-auto mb-2 h-7 w-7" style={{ color: 'var(--accent)' }} />
                   <div className="text-sm font-semibold" style={{ color: 'var(--accent-ink)' }}>
-                    Drop files here to attach (.csv, .md, .json, code)
+                    Drop files or images to attach
                   </div>
                 </div>
               </div>
@@ -676,7 +834,8 @@ export default function App() {
                   type="button"
                   onClick={() => setSettingsOpen(true)}
                   title="Model & Agent Settings"
-                  className="hidden items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors hover:bg-[var(--bg-hover)] sm:inline-flex"
+                  aria-label="Model & Agent Settings"
+                  className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors hover:bg-[var(--bg-hover)]"
                   style={{
                     backgroundColor: 'var(--bg-surface)',
                     borderColor: 'var(--border-hairline)',
@@ -687,7 +846,7 @@ export default function App() {
                   <span className="hidden xl:inline">
                     {settings.provider === 'builtin'
                       ? 'Auto Engine'
-                      : settings.model || settings.provider}
+                      : getLlmModel(settings) || settings.provider}
                   </span>
                 </button>
 
@@ -724,130 +883,14 @@ export default function App() {
             {!activeSession ? (
               <div className="flex-1 overflow-y-auto px-4 py-10 sm:px-8">
                 <div className="mx-auto flex max-w-3xl flex-col items-center">
-                  <div
-                    className="mb-4 inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium"
-                    style={{
-                      backgroundColor: 'var(--bg-surface)',
-                      borderColor: 'var(--border-hairline)',
-                      color: 'var(--text-secondary)',
-                    }}
-                  >
-                    <Wand2 className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
-                    <span>Powered by @winai/mde · Interactive Markdown Engine</span>
-                  </div>
-
                   <h2 className="text-center text-2xl font-bold tracking-tight sm:text-4xl">
-                    What should the agent build today?
+                    What would you like to create?
                   </h2>
-                  <p
-                    className="mt-2.5 max-w-xl text-center text-sm"
-                    style={{ color: 'var(--text-secondary)' }}
-                  >
-                    Plan, invoke MCP tools, and ship interactive deliverables — dashboards, slide
-                    decks, architecture specs, runnable sandboxes, and MJML emails in one workspace.
+                  <p className="mt-2 max-w-lg text-center text-sm leading-relaxed text-[var(--text-secondary)]">
+                    Build a document, analyze a file, or create an image.
                   </p>
-
-                  {/* Hero Composer */}
-                  <div
-                    className="mt-7 w-full rounded-2xl border p-3 shadow-sm transition-shadow focus-within:ring-2"
-                    style={{
-                      backgroundColor: 'var(--bg-surface)',
-                      borderColor: 'var(--border-strong)',
-                      // @ts-expect-error css var ring
-                      '--tw-ring-color': 'var(--ring-focus)',
-                    }}
-                  >
-                    <textarea
-                      rows={3}
-                      value={prompt}
-                      onChange={(e) => setPrompt(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' && !e.shiftKey) {
-                          e.preventDefault()
-                          handleSubmit()
-                        }
-                      }}
-                      placeholder="Describe a task, drop a CSV/Markdown file, or ask to build a dashboard, slide deck, or email..."
-                      className="w-full resize-none bg-transparent px-1.5 py-1 text-sm outline-none placeholder:text-[var(--text-muted)]"
-                    />
-
-                    {attachments.length > 0 && (
-                      <div className="mb-2 flex flex-wrap gap-1.5">
-                        {attachments.map((att) => (
-                          <span
-                            key={att.id}
-                            className="inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] font-medium"
-                            style={{
-                              backgroundColor: 'var(--bg-subtle)',
-                              borderColor: 'var(--border-hairline)',
-                            }}
-                          >
-                            <Paperclip className="h-3 w-3" style={{ color: 'var(--accent)' }} />
-                            <span className="max-w-[160px] truncate">{att.name}</span>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setAttachments((prev) => prev.filter((a) => a.id !== att.id))
-                              }
-                              className="hover:text-red-500"
-                            >
-                              <X className="h-3 w-3" />
-                            </button>
-                          </span>
-                        ))}
-                      </div>
-                    )}
-
-                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2 pt-2 border-t" style={{ borderColor: 'var(--border-hairline)' }}>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => attachInputRef.current?.click()}
-                          title="Attach files (.csv, .md, .json, code)"
-                          className="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-medium transition-colors hover:border-[var(--accent)]"
-                          style={{
-                            backgroundColor: 'var(--bg-subtle)',
-                            borderColor: 'var(--border-hairline)',
-                            color: 'var(--text-secondary)',
-                          }}
-                        >
-                          <Paperclip className="h-3.5 w-3.5" />
-                          <span>Attach</span>
-                        </button>
-                        {MODE_OPTIONS.map((opt) => {
-                          const active = mode === opt.id
-                          return (
-                            <button
-                              key={opt.id}
-                              type="button"
-                              onClick={() => setMode(opt.id)}
-                              className="rounded-lg px-2.5 py-1 text-xs font-medium transition-colors"
-                              style={{
-                                backgroundColor: active
-                                  ? 'var(--accent-soft)'
-                                  : 'var(--bg-subtle)',
-                                color: active
-                                  ? 'var(--accent-ink)'
-                                  : 'var(--text-secondary)',
-                              }}
-                            >
-                              {opt.label}
-                            </button>
-                          )
-                        })}
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => handleSubmit()}
-                        disabled={!prompt.trim() && attachments.length === 0}
-                        className="inline-flex h-9 w-9 items-center justify-center rounded-xl text-white transition-all disabled:opacity-35 hover:opacity-90"
-                        style={{ backgroundColor: 'var(--accent)' }}
-                        title="Send prompt (Enter)"
-                      >
-                        <ArrowUp className="h-4 w-4" />
-                      </button>
-                    </div>
+                  <div className="mt-6 w-full">
+                    <TaskComposer {...composerProps} />
                   </div>
 
                   {/* Starter Task Cards */}
@@ -856,7 +899,7 @@ export default function App() {
                       className="mb-3 text-xs font-semibold uppercase tracking-wider"
                       style={{ color: 'var(--text-muted)' }}
                     >
-                      Quick-Start Agent Templates
+                      Start with a template
                     </div>
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
                       {STARTER_TASKS.map((task) => {
@@ -934,7 +977,8 @@ export default function App() {
                                       key={att.id}
                                       className="inline-flex items-center gap-1 rounded-md bg-white/15 px-2 py-0.5 text-[11px]"
                                     >
-                                      <Paperclip className="h-3 w-3" />
+                                      {att.image ? <img src={imageDataUrl(att.image)} alt="" className="h-8 w-8 rounded object-cover" /> :
+                                        <Paperclip className="h-3 w-3" />}
                                       {att.name}
                                     </span>
                                   ))}
@@ -1042,7 +1086,7 @@ export default function App() {
                                       color: 'var(--accent-ink)',
                                     }}
                                   >
-                                    <FileCode2 className="h-4 w-4" />
+                                    {art.image ? <ImageIcon aria-hidden="true" className="h-4 w-4" /> : <FileCode2 aria-hidden="true" className="h-4 w-4" />}
                                   </span>
                                   <div>
                                     <div className="text-xs font-semibold">{art.title}</div>
@@ -1063,7 +1107,7 @@ export default function App() {
                     {/* Smart Follow-up Suggestions + Regenerate */}
                     {!isRunning && activeSession.messages.length > 0 && (
                       <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                        {activeSession.artifacts.length > 0 &&
+                        {activeArtifactForModal && activeArtifactForModal.category !== 'image' && mode !== 'image' &&
                           [
                             'Add an FAQ section',
                             'Add a comparison table',
@@ -1109,85 +1153,8 @@ export default function App() {
                   className="shrink-0 border-t px-4 py-3 sm:px-6"
                   style={{ borderColor: 'var(--border-hairline)' }}
                 >
-                  <div className="mx-auto max-w-2xl space-y-2">
-                    {attachments.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5">
-                        {attachments.map((att) => (
-                          <span
-                            key={att.id}
-                            className="inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] font-medium"
-                            style={{
-                              backgroundColor: 'var(--bg-surface)',
-                              borderColor: 'var(--border-hairline)',
-                            }}
-                          >
-                            <Paperclip className="h-3 w-3" style={{ color: 'var(--accent)' }} />
-                            <span className="max-w-[160px] truncate">{att.name}</span>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setAttachments((prev) => prev.filter((a) => a.id !== att.id))
-                              }
-                              className="hover:text-red-500"
-                            >
-                              <X className="h-3 w-3" />
-                            </button>
-                          </span>
-                        ))}
-                      </div>
-                    )}
-
-                    <div
-                      className="flex items-end gap-2 rounded-2xl border p-2 shadow-xs"
-                      style={{
-                        backgroundColor: 'var(--bg-surface)',
-                        borderColor: 'var(--border-strong)',
-                      }}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => attachInputRef.current?.click()}
-                        title="Attach files (.csv, .md, .json, code)"
-                        className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition-colors hover:bg-[var(--bg-hover)]"
-                        style={{ color: 'var(--text-muted)' }}
-                      >
-                        <Paperclip className="h-4 w-4" />
-                      </button>
-                      <textarea
-                        rows={1}
-                        value={prompt}
-                        onChange={(e) => setPrompt(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' && !e.shiftKey) {
-                            e.preventDefault()
-                            handleSubmit()
-                          }
-                        }}
-                        placeholder="Ask a follow-up, drop a CSV/MD file, or refine the active artifact..."
-                        className="max-h-36 flex-1 resize-none bg-transparent px-1 py-1.5 text-sm outline-none placeholder:text-[var(--text-muted)]"
-                      />
-                      {isRunning ? (
-                        <button
-                          type="button"
-                          onClick={handleStop}
-                          className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-red-500 text-white hover:bg-red-600"
-                          title="Stop agent"
-                        >
-                          <Square className="h-3.5 w-3.5 fill-current" />
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => handleSubmit()}
-                          disabled={!prompt.trim() && attachments.length === 0}
-                          className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-white transition-opacity disabled:opacity-35 hover:opacity-90"
-                          style={{ backgroundColor: 'var(--accent)' }}
-                          title="Send prompt"
-                        >
-                          <ArrowUp className="h-4 w-4" />
-                        </button>
-                      )}
-                    </div>
+                  <div className="mx-auto max-w-2xl">
+                    <TaskComposer {...composerProps} followUp running={isRunning} />
                   </div>
                 </div>
               </>
@@ -1202,7 +1169,7 @@ export default function App() {
             aria-orientation="vertical"
             title="Drag to resize Workspace"
             onMouseDown={() => setIsResizing(true)}
-            className="hidden md:flex w-1.5 shrink-0 cursor-col-resize items-center justify-center transition-colors hover:bg-[var(--accent)]/30"
+            className="no-print hidden md:flex w-1.5 shrink-0 cursor-col-resize items-center justify-center transition-colors hover:bg-[var(--accent)]/30"
           >
             <span
               className="h-10 w-0.5 rounded-full"
@@ -1216,8 +1183,8 @@ export default function App() {
           <div
             className={
               workspaceMaximized
-                ? 'h-full w-full'
-                : 'fixed inset-0 z-40 h-full w-full md:static md:z-auto md:shrink-0'
+                ? 'workspace-container h-full w-full'
+                : 'workspace-container fixed inset-0 z-40 h-full w-full md:static md:z-auto md:shrink-0'
             }
             style={
               !workspaceMaximized
@@ -1226,6 +1193,7 @@ export default function App() {
             }
           >
             <WorkspacePanel
+              key={activeSession.id}
               artifacts={activeSession.artifacts}
               activeArtifactId={activeSession.activeArtifactId}
               steps={allSessionSteps}
@@ -1242,6 +1210,7 @@ export default function App() {
                 }))
               }
               onUpdateArtifactMarkdown={handleUpdateArtifactMarkdown}
+              onAttachImage={handleAttachImage}
               onCreateArtifact={handleCreateArtifact}
               onToggleMaximize={() => setWorkspaceMaximized((v) => !v)}
               onClose={() => {
@@ -1254,8 +1223,7 @@ export default function App() {
       </div>
 
       {/* Settings Modal */}
-      <SettingsModal
-        open={settingsOpen}
+      {settingsOpen && <SettingsModal
         settings={settings}
         sessionCount={sessions.length}
         onClose={() => setSettingsOpen(false)}
@@ -1263,7 +1231,7 @@ export default function App() {
         onExportBackup={handleExportBackup}
         onImportBackup={handleImportBackup}
         onClearAllSessions={handleClearAllSessions}
-      />
+      />}
 
       {/* MCP Hub Modal */}
       <McpModal

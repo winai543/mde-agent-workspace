@@ -41,65 +41,78 @@ export function exportAsMarkdown(source: string, filename: string) {
   downloadFile(source, safeName, 'text/markdown;charset=utf-8')
 }
 
-export function exportAsHtml(source: string, title: string, filename: string, theme: MdeTheme) {
-  const engine = getMdeEngine()
-  const container = document.createElement('div')
-  engine.render(source, container, {
-    renderer: 'html',
-    theme,
-    allowDemos: false,
-  })
-
-  const palette =
-    theme === 'dark'
-      ? { bg: '#0e1014', card: '#181c24', text: '#f4f4f5', border: '#272d3a', accent: '#2dd4bf' }
-      : theme === 'ocean'
-        ? { bg: '#f2f7fa', card: '#ffffff', text: '#0f2438', border: '#d1e0ec', accent: '#0284c7' }
-        : { bg: '#faf9f6', card: '#ffffff', text: '#18181b', border: '#e5e2da', accent: '#0d9488' }
-
+export async function exportAsHtml(
+  source: string,
+  title: string,
+  filename: string,
+  theme: MdeTheme,
+  allowDemos: boolean,
+) {
+  const { scriptUrl, stylesheetUrl } = await import('virtual:mde-standalone')
+  const exportTheme = theme === 'dark' || theme === 'ocean' ? theme : 'light'
+  const documentData = JSON.stringify({ source, theme: exportTheme, allowDemos }).replace(/</g, '\\u003c')
+  const safeTitle = title.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
   const htmlDoc = `<!doctype html>
-<html lang="en">
+<html lang="en" data-export-theme="${exportTheme}">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>${title.replace(/[<>&"]/g, '')}</title>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>${safeTitle}</title>
+  <link rel="stylesheet" href="${stylesheetUrl}">
   <style>
-    :root { color-scheme: ${theme === 'dark' ? 'dark' : 'light'}; }
+    :root {
+      color-scheme: light;
+      --export-canvas: #eef0f6;
+      --export-glow: #e2e3f2;
+      --export-edge: #dfe1ed;
+      --export-shadow: 0 14px 44px #25234614, 0 2px 8px #2523460a;
+      background-color: var(--export-canvas);
+    }
+    :root[data-export-theme="dark"] {
+      color-scheme: dark;
+      --export-canvas: #10111b;
+      --export-glow: #23243a;
+      --export-edge: #303247;
+      --export-shadow: 0 14px 44px #0005, 0 2px 8px #0003;
+    }
+    :root[data-export-theme="ocean"] {
+      --export-canvas: #e7f1f8;
+      --export-glow: #d4e9f6;
+      --export-edge: #cadfeb;
+      --export-shadow: 0 14px 44px #1745631a, 0 2px 8px #1745630a;
+    }
     body {
+      box-sizing: border-box;
+      min-height: 100vh;
       margin: 0;
-      padding: 40px 20px;
-      background: ${palette.bg};
-      color: ${palette.text};
-      font-family: Inter, "Noto Sans Thai", system-ui, -apple-system, sans-serif;
-      line-height: 1.7;
+      padding: clamp(12px, 4vw, 48px);
+      background: radial-gradient(ellipse 75% 32rem at 50% 0, var(--export-glow), transparent)
+        var(--export-canvas);
     }
-    main {
-      max-width: 860px;
-      margin: 0 auto;
-      background: ${palette.card};
-      border: 1px solid ${palette.border};
-      border-radius: 16px;
-      padding: 40px 44px;
-      box-shadow: 0 8px 30px rgba(0, 0, 0, 0.05);
+    #mde-output { max-width: 1280px; margin-inline: auto; min-width: 0; }
+    #mde-output > mde-document {
+      box-sizing: border-box;
+      min-width: 0;
+      padding: clamp(16px, 3.2vw, 48px);
+      border: 1px solid var(--export-edge);
+      border-radius: clamp(14px, 2vw, 24px);
+      box-shadow: var(--export-shadow);
     }
-    a { color: ${palette.accent}; }
-    pre {
-      overflow-x: auto;
-      padding: 14px 16px;
-      border-radius: 10px;
-      border: 1px solid ${palette.border};
+    @media print {
+      :root, body { background: #fff; }
+      body { padding: 0; }
+      #mde-output > mde-document { border: 0; border-radius: 0; box-shadow: none; padding: 0; }
     }
-    table { width: 100%; border-collapse: collapse; margin: 16px 0; }
-    th, td { border: 1px solid ${palette.border}; padding: 10px 12px; text-align: left; }
   </style>
 </head>
 <body>
-  <main>${container.innerHTML}</main>
+  <main id="mde-output"><noscript>Enable JavaScript to view this interactive MDE document.</noscript></main>
+  <script id="mde-source" type="application/json">${documentData}</script>
+  <script src="${scriptUrl}"></script>
 </body>
 </html>`
 
-  engine.unmount(container)
-  const safeName = filename.replace(/\.md$/i, '') + '.html'
+  const safeName = filename.replace(/\.(?:md|markdown|txt)$/i, '') + '.html'
   downloadFile(htmlDoc, safeName, 'text/html;charset=utf-8')
 }
 
@@ -136,6 +149,66 @@ export async function compileEmailPreview(
       preview: typeof fm.preview === 'string' ? fm.preview : '',
       webUrl: typeof fm.webUrl === 'string' ? fm.webUrl : '',
     },
+  }
+}
+
+export async function printCompiledEmail(source: string, title: string, theme: MdeTheme) {
+  const { html } = await compileEmailPreview(source, theme)
+  if (!html.trim()) throw new Error('The email renderer returned no printable content.')
+
+  const frame = document.createElement('iframe')
+  frame.className = 'email-print-frame no-print'
+  frame.tabIndex = -1
+  frame.setAttribute('aria-hidden', 'true')
+  frame.setAttribute('sandbox', 'allow-same-origin allow-modals')
+  frame.setAttribute('referrerpolicy', 'no-referrer')
+  frame.srcdoc = html
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timeout = window.setTimeout(() => reject(new Error('The email took too long to load for printing.')), 15000)
+      frame.onload = () => {
+        window.clearTimeout(timeout)
+        resolve()
+      }
+      document.body.append(frame)
+    })
+    const printWindow = frame.contentWindow
+    const printDocument = frame.contentDocument
+    if (!printWindow || !printDocument) throw new Error('The browser could not prepare the email for printing.')
+
+    printDocument.title = title
+    const css = printDocument.createElement('style')
+    css.textContent = `@media print {
+      @page { margin: 12mm; }
+      body { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+      /* MJML wraps the message in a single-cell table and an inline column. */
+      [aria-roledescription="email"] > div > table[role="presentation"],
+      [aria-roledescription="email"] > div > table[role="presentation"] > tbody,
+      [aria-roledescription="email"] > div > table[role="presentation"] > tbody > tr,
+      [aria-roledescription="email"] > div > table[role="presentation"] > tbody > tr > td,
+      [aria-roledescription="email"] .mj-column-per-100 {
+        display: block !important;
+      }
+      .mj-column-per-100 > table > tbody > tr { break-inside: avoid; }
+    }`
+    printDocument.head.append(css)
+
+    const cleanup = () => {
+      window.removeEventListener('afterprint', cleanup)
+      frame.remove()
+    }
+    printWindow.addEventListener('afterprint', cleanup, { once: true })
+    window.addEventListener('afterprint', cleanup, { once: true })
+    try {
+      printWindow.print()
+    } catch (error) {
+      cleanup()
+      throw error
+    }
+  } catch (error) {
+    frame.remove()
+    throw error
   }
 }
 

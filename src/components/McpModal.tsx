@@ -1,3 +1,4 @@
+import { ModalDialog } from './ModalDialog'
 import { useEffect, useState } from 'react'
 import {
   AlertCircle,
@@ -275,17 +276,9 @@ export function McpModal({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs">
-      <div
-        className="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border shadow-2xl"
-        style={{
-          backgroundColor: 'var(--bg-surface)',
-          borderColor: 'var(--border-hairline)',
-        }}
-      >
-        {/* Header */}
+    <ModalDialog labelId="mcp-hub-title" className="max-w-2xl" onClose={onClose}>
         <div
-          className="flex items-center justify-between border-b px-5 py-3.5"
+          className="flex shrink-0 items-center justify-between border-b px-5 py-3.5"
           style={{ borderColor: 'var(--border-hairline)' }}
         >
           <div className="flex items-center gap-2.5">
@@ -296,7 +289,7 @@ export function McpModal({
               <Plug className="h-4 w-4" />
             </span>
             <div>
-              <h2 className="text-sm font-semibold leading-tight">
+              <h2 id="mcp-hub-title" className="text-sm font-semibold leading-tight">
                 MCP Hub — Model Context Protocol
               </h2>
               <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
@@ -307,6 +300,7 @@ export function McpModal({
 
           <button
             type="button"
+            aria-label="Close MCP Hub"
             onClick={onClose}
             className="rounded-lg p-1.5 hover:bg-[var(--bg-hover)]"
             style={{ color: 'var(--text-muted)' }}
@@ -859,7 +853,7 @@ export function McpModal({
 
         {/* Footer */}
         <div
-          className="flex items-center justify-between border-t px-5 py-3 text-[11px]"
+          className="flex shrink-0 items-center justify-between border-t px-5 py-3 text-[11px]"
           style={{
             borderColor: 'var(--border-hairline)',
             color: 'var(--text-muted)',
@@ -875,7 +869,6 @@ export function McpModal({
             Done
           </button>
         </div>
-      </div>
-    </div>
+    </ModalDialog>
   )
 }

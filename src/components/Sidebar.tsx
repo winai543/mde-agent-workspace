@@ -87,7 +87,7 @@ export function Sidebar({
           className="flex items-center gap-2.5 text-left focus:outline-none"
         >
           <span
-            className="flex h-8 w-8 items-center justify-center rounded-xl text-white shadow-sm"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-white shadow-sm"
             style={{ backgroundColor: 'var(--accent)' }}
           >
             <svg
@@ -106,17 +106,9 @@ export function Sidebar({
               <path d="M12 12L4 7.5" />
             </svg>
           </span>
-          <div>
-            <div className="text-sm font-semibold tracking-tight leading-none">
-              MDE Agent
-            </div>
-            <div
-              className="mt-1 text-[11px] font-medium"
-              style={{ color: 'var(--text-muted)' }}
-            >
-              Autonomous Studio
-            </div>
-          </div>
+          <span className="text-sm font-semibold leading-tight tracking-tight">
+            MDE Agent Workspace
+          </span>
         </button>
 
         <button
