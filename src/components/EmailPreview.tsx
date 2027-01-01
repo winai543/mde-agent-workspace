@@ -15,6 +15,7 @@ import {
   Smartphone,
 } from 'lucide-react'
 import type { MdeTheme } from '../types'
+import { CodePreview } from './SyntaxCode'
 import {
   compileEmailPreview,
   downloadFile,
@@ -325,16 +326,13 @@ export function EmailPreview({ source, filename, theme }: EmailPreviewProps) {
           </div>
         )}
 
-        {subView === 'mjml' && (
-          <pre className="p-4 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words">
-            {compiled.mjml}
-          </pre>
-        )}
-
-        {subView === 'html' && (
-          <pre className="p-4 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words">
-            {compiled.html}
-          </pre>
+        {subView !== 'rendered' && (
+          <CodePreview
+            value={subView === 'mjml' ? compiled.mjml : compiled.html}
+            language={subView}
+            label={subView === 'mjml' ? 'MJML source' : 'HTML source'}
+            className="p-4 text-xs leading-relaxed"
+          />
         )}
       </div>
 

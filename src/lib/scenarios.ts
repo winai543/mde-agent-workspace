@@ -704,11 +704,15 @@ Review and edit it directly in the **Workspace** panel on the right, or ask me t
 }
 
 export function matchBuiltinScenario(prompt: string, mode: AgentMode): BuiltinScenario {
+  if (mode === 'auto') {
+    if (/สไลด์|นำเสนอ|\b(slides?|presentation|deck)\b/i.test(prompt)) mode = 'presentation'
+    else if (/อีเมล|จดหมายข่าว|\b(email|mjml|newsletter)\b/i.test(prompt)) mode = 'email'
+  }
   const lower = mode === 'auto' ? prompt.toLowerCase() : mode === 'research' ? 'architecture' : ''
 
   if (
     mode === 'dashboard' ||
-    /dashboard|sales|kpi|quarter|q[1-4]|revenue|analytics/.test(lower)
+    /แดชบอร์ด|ยอดขาย|รายได้|dashboard|sales|kpi|quarter|q[1-4]|revenue|analytics/.test(lower)
   ) {
     return {
       category: 'dashboard',
@@ -815,7 +819,7 @@ Use the slide controls or launch **Fullscreen** presentation mode in the **Works
     }
   }
 
-  if (/architecture|api|microservice|backend|mermaid|deploy|code|spec/.test(lower)) {
+  if (/สถาปัตยกรรม|architecture|api|microservice|backend|mermaid|deploy|code|spec/.test(lower)) {
     return {
       category: 'architecture',
       artifactTitle: 'Multi-Agent Backend & API Spec',
@@ -862,7 +866,7 @@ Inspect the diagram and copy code snippets from the **Workspace** panel.`,
     }
   }
 
-  if (mode === 'demo' || /roi|calculator|demo|interactive|sandbox|simulat/.test(lower)) {
+  if (mode === 'demo' || /เครื่องคำนวณ|เดโม|roi|calculator|demo|interactive|sandbox|simulat/.test(lower)) {
     return {
       category: 'demo',
       artifactTitle: 'Interactive ROI Calculator Demo',

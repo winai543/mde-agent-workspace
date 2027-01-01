@@ -3,21 +3,30 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Code2,
   Copy,
   Download,
+  ExternalLink,
   Eye,
   FileCode2,
   FileText,
   FolderOpen,
+  History,
   Loader2,
   Mail,
+  MoreHorizontal,
   Paperclip,
+  Pencil,
   Maximize2,
   Minimize2,
   Plus,
   Printer,
+  RotateCcw,
+  Share2,
   Terminal,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react'
@@ -26,7 +35,10 @@ import type { AgentStep, Artifact, MdeTheme } from '../types'
 import { MdeRenderer } from './MdeRenderer'
 import { EmailPreview } from './EmailPreview'
 import { OptionPicker } from './OptionPicker'
+import { CodeEditor, CodePreview } from './SyntaxCode'
+import { structuredOutputLanguage } from '../lib/syntax'
 import { imageByteSize, imageDataUrl } from '../lib/images'
+import { encodeSharedPreview } from '../lib/sharePreview'
 import {
   exportAsHtml,
   exportAsMarkdown,
@@ -50,8 +62,12 @@ interface WorkspacePanelProps {
   onChangeTab: (tab: WorkspaceTab) => void
   onSelectArtifact: (id: string) => void
   onUpdateArtifactMarkdown: (id: string, markdown: string) => void
+  onRestoreArtifactVersion?: (id: string, markdown: string, versionLabel: string) => void
   onAttachImage: (artifact: Artifact) => void
   onCreateArtifact: (title: string, filename: string, markdown: string) => void
+  onRenameArtifact?: (id: string, title: string, filename: string) => void
+  onDuplicateArtifact?: (id: string) => void
+  onDeleteArtifact?: (id: string) => void
   onToggleMaximize: () => void
   onClose: () => void
 }
@@ -68,7 +84,11 @@ export function WorkspacePanel({
   onChangeTab,
   onSelectArtifact,
   onUpdateArtifactMarkdown,
+  onRestoreArtifactVersion,
   onCreateArtifact,
+  onRenameArtifact,
+  onDuplicateArtifact,
+  onDeleteArtifact,
   onAttachImage,
   onToggleMaximize,
   onClose,
@@ -77,7 +97,19 @@ export function WorkspacePanel({
   const [exportingHtml, setExportingHtml] = useState(false)
   const [printing, setPrinting] = useState(false)
   const [exportNotice, setExportNotice] = useState<string | null>(null)
+  const [shareBanner, setShareBanner] = useState<{
+    url: string
+    filename: string
+    versionLabel: string
+    copied: boolean
+  } | null>(null)
   const [replay, setReplay] = useState<{ artifactId: string; stepId: string } | null>(null)
+  const [historyOpen, setHistoryOpen] = useState(false)
+  const [actionsOpen, setActionsOpen] = useState(false)
+  const [replayScope, setReplayScope] = useState<'file' | 'all'>('file')
+  const [editingArtId, setEditingArtId] = useState<string | null>(null)
+  const [editArtTitle, setEditArtTitle] = useState('')
+  const [editArtFile, setEditArtFile] = useState('')
 
   const activeArtifact =
     artifacts.find((a) => a.id === activeArtifactId) ??
@@ -89,6 +121,69 @@ export function WorkspacePanel({
     : -1
   const replayStep = steps[replayIndex]
   const displayedMarkdown = replayStep?.snapshotMarkdown ?? activeArtifact?.markdown ?? ''
+
+  const replayMeta = useMemo(() => {
+    let prevSnap: string | undefined
+    let versionSeq = 0
+    const stepMeta = steps.map((s) => {
+      const hasSnapshot = s.snapshotMarkdown !== undefined
+      const isChangedSnapshot = hasSnapshot && s.snapshotMarkdown !== prevSnap
+      if (hasSnapshot) prevSnap = s.snapshotMarkdown
+      const version = isChangedSnapshot ? ++versionSeq : hasSnapshot ? versionSeq : 0
+      return { hasSnapshot, isChangedSnapshot, version }
+    })
+    return { stepMeta, totalVersions: versionSeq }
+  }, [steps])
+
+  const activeVersionNum =
+    replayIndex >= 0 ? replayMeta.stepMeta[replayIndex]?.version || 0 : replayMeta.totalVersions
+  const currentVersionLabel = replayStep
+    ? activeVersionNum
+      ? `v${activeVersionNum}`
+      : `Step ${replayIndex + 1}`
+    : replayMeta.totalVersions > 0
+      ? `v${replayMeta.totalVersions} · Live`
+      : 'Live'
+
+  const handleShareArtifact = async (
+    art: Artifact,
+    markdown: string,
+    versionLabel: string,
+  ) => {
+    if (art.category === 'image') {
+      setExportNotice('Image artifacts cannot be shared via URL hash. Download the image instead.')
+      return
+    }
+    try {
+      const encoded = await encodeSharedPreview({
+        title: art.title,
+        filename: art.filename,
+        category: art.category,
+        theme,
+        versionLabel,
+        markdown,
+      })
+      if (!encoded.ok) {
+        setExportNotice(encoded.error)
+        return
+      }
+      let copiedOk = false
+      try {
+        await navigator.clipboard.writeText(encoded.url)
+        copiedOk = true
+      } catch {
+        // Clipboard may be blocked; user can still copy/open from banner
+      }
+      setShareBanner({
+        url: encoded.url,
+        filename: art.filename,
+        versionLabel,
+        copied: copiedOk,
+      })
+    } catch (err) {
+      setExportNotice(err instanceof Error ? err.message : 'Unable to create share link.')
+    }
+  }
 
   const diagnostics: DirectiveDiagnostic[] = useMemo(() => {
     if (!displayedMarkdown) return []
@@ -215,25 +310,37 @@ export function WorkspacePanel({
           borderColor: 'var(--border-hairline)',
         }}
       >
-        {/* Left: Status Indicator + Compact Segmented Tabs */}
-        <div className="flex min-w-0 items-center gap-2">
-          <span
-            title={isRunning ? 'Agent running' : activeArtifact?.filename ?? 'MDE Studio'}
-            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg"
-            style={{
-              backgroundColor: 'var(--accent-soft)',
-              color: 'var(--accent-ink)',
-            }}
-          >
-            {isRunning ? (
+        {/* Left: Compact Segmented Tabs (always visible, never clipped) */}
+        <div className="flex min-w-0 items-center gap-1.5">
+          {isRunning && (
+            <span
+              title="Agent running"
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg"
+              style={{
+                backgroundColor: 'var(--accent-soft)',
+                color: 'var(--accent-ink)',
+              }}
+            >
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <span
-                className="h-2 w-2 rounded-full"
-                style={{ backgroundColor: 'var(--accent)' }}
-              />
-            )}
-          </span>
+            </span>
+          )}
+
+          {isMaximized && (
+            <button
+              type="button"
+              onClick={onToggleMaximize}
+              title="Restore split view and show Chat"
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-xs font-medium transition-colors hover:border-[var(--accent)]"
+              style={{
+                backgroundColor: 'var(--bg-subtle)',
+                borderColor: 'var(--border-hairline)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              <Minimize2 className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
+              <span>Show Chat</span>
+            </button>
+          )}
 
           <div
             className="flex items-center gap-0.5 rounded-lg p-0.5 overflow-x-auto"
@@ -273,10 +380,10 @@ export function WorkspacePanel({
           </div>
         </div>
 
-        {/* Right: Artifact Switcher (if multiple) + Validation Pill + Quick Actions */}
-        <div className="flex shrink-0 items-center gap-1">
+        {/* Right: Compact File Switcher + Status + Share + Actions Menu + Close */}
+        <div className="relative flex shrink-0 items-center gap-1">
           {artifacts.length > 1 && (
-            <div className="hidden max-w-36 xl:block">
+            <div className="hidden max-w-32 2xl:block">
               <OptionPicker
                 label="Workspace file"
                 compact
@@ -294,17 +401,16 @@ export function WorkspacePanel({
             diagnostics.length === 0 ? (
               <span
                 title="All MDE directives valid"
-                className="hidden items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold whitespace-nowrap text-emerald-600 dark:text-emerald-400 lg:inline-flex"
+                className="inline-flex items-center justify-center rounded-md p-1 text-emerald-600 dark:text-emerald-400"
               >
-                <CheckCircle2 className="h-3 w-3 shrink-0" />
-                <span>Valid</span>
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
               </span>
             ) : (
               <button
                 type="button"
                 onClick={() => onChangeTab('source')}
                 title="View MDE Validator diagnostics"
-                className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold whitespace-nowrap text-amber-600"
+                className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold whitespace-nowrap text-amber-600"
               >
                 <AlertTriangle className="h-3 w-3 shrink-0" />
                 <span>{diagnostics.length}</span>
@@ -312,40 +418,135 @@ export function WorkspacePanel({
             )
           )}
 
-          {activeArtifact && (
-            <>
-              <button
-                type="button"
-                onClick={handleCopySource}
-                title="Copy MDE Markdown"
-                className="rounded-md p-1.5 transition-colors hover:bg-[var(--bg-hover)]"
-                style={{ color: 'var(--text-muted)' }}
-              >
-                {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
-              </button>
-              <button
-                type="button"
-                onClick={handlePrint}
-                disabled={printing}
-                title="Print or Save as PDF"
-                aria-label="Print or Save as PDF"
-                className="rounded-md p-1.5 transition-colors hover:bg-[var(--bg-hover)]"
-                style={{ color: 'var(--text-muted)' }}
-              >
-                {printing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Printer className="h-3.5 w-3.5" />}
-              </button>
-            </>
+          {activeArtifact && !activeArtifact.image && (
+            <button
+              type="button"
+              onClick={() =>
+                void handleShareArtifact(activeArtifact, displayedMarkdown, currentVersionLabel)
+              }
+              title={`Share preview link (${currentVersionLabel})`}
+              aria-label="Share preview link"
+              className="rounded-md p-1.5 transition-colors hover:bg-[var(--bg-hover)]"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              <Share2 className="h-3.5 w-3.5" />
+            </button>
           )}
 
+          {/* Consolidated More Actions Menu */}
           <button
             type="button"
-            onClick={onToggleMaximize}
-            title={isMaximized ? 'Restore split view' : 'Maximize workspace'}
+            onClick={() => setActionsOpen((v) => !v)}
+            title="More document actions (Copy, Print, Export, Maximize)"
+            aria-label="More document actions"
             className="rounded-md p-1.5 transition-colors hover:bg-[var(--bg-hover)]"
-            style={{ color: 'var(--text-muted)' }}
+            style={{
+              color: actionsOpen ? 'var(--accent)' : 'var(--text-muted)',
+              backgroundColor: actionsOpen ? 'var(--accent-soft)' : 'transparent',
+            }}
           >
-            {isMaximized ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+            <MoreHorizontal className="h-3.5 w-3.5" />
           </button>
+
+          {actionsOpen && (
+            <div
+              className="absolute top-10 right-0 z-40 w-52 overflow-hidden rounded-xl border p-1 shadow-xl"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                borderColor: 'var(--border-hairline)',
+              }}
+            >
+              {activeArtifact && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleCopySource()
+                      setActionsOpen(false)
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-[var(--bg-hover)]"
+                  >
+                    {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" style={{ color: 'var(--text-muted)' }} />}
+                    <span>Copy MDE Markdown</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={printing}
+                    onClick={() => {
+                      setActionsOpen(false)
+                      void handlePrint()
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                  >
+                    <Printer className="h-3.5 w-3.5" style={{ color: 'var(--text-muted)' }} />
+                    <span>Print / Save as PDF</span>
+                  </button>
+
+                  {!activeArtifact.image && (
+                    <>
+                      <div className="my-1 border-t" style={{ borderColor: 'var(--border-hairline)' }} />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleExportMd(activeArtifact)
+                          setActionsOpen(false)
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-[var(--bg-hover)]"
+                      >
+                        <FileText className="h-3.5 w-3.5" style={{ color: 'var(--text-muted)' }} />
+                        <span>Download .md</span>
+                      </button>
+
+                      {isEmailArtifact ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActionsOpen(false)
+                            void handleExportEmailHtml(activeArtifact)
+                          }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-[var(--bg-hover)]"
+                        >
+                          <Download className="h-3.5 w-3.5" style={{ color: 'var(--text-muted)' }} />
+                          <span>Download Email .html</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={exportingHtml}
+                          onClick={() => {
+                            setActionsOpen(false)
+                            void handleExportHtml(activeArtifact)
+                          }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                        >
+                          <Download className="h-3.5 w-3.5" style={{ color: 'var(--text-muted)' }} />
+                          <span>Download Standalone .html</span>
+                        </button>
+                      )}
+                    </>
+                  )}
+                  <div className="my-1 border-t" style={{ borderColor: 'var(--border-hairline)' }} />
+                </>
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  onToggleMaximize()
+                  setActionsOpen(false)
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-[var(--bg-hover)]"
+              >
+                {isMaximized ? (
+                  <Minimize2 className="h-3.5 w-3.5" style={{ color: 'var(--text-muted)' }} />
+                ) : (
+                  <Maximize2 className="h-3.5 w-3.5" style={{ color: 'var(--text-muted)' }} />
+                )}
+                <span>{isMaximized ? 'Restore Split View' : 'Maximize Workspace'}</span>
+              </button>
+            </div>
+          )}
 
           <button
             type="button"
@@ -377,18 +578,113 @@ export function WorkspacePanel({
         </div>
       )}
 
+      {/* Share Link Banner */}
+      {shareBanner && (
+        <div
+          role="status"
+          className="no-print flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2 text-xs"
+          style={{
+            backgroundColor: 'var(--accent-soft)',
+            color: 'var(--accent-ink)',
+            borderColor: 'var(--border-hairline)',
+          }}
+        >
+          <div className="flex min-w-0 items-center gap-1.5">
+            <Share2 className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate font-medium">
+              {shareBanner.copied ? 'Share link copied' : 'Share link ready'} ·{' '}
+              <code className="font-mono">{shareBanner.filename}</code> ({shareBanner.versionLabel})
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  await navigator.clipboard.writeText(shareBanner.url)
+                  setShareBanner((prev) => (prev ? { ...prev, copied: true } : prev))
+                } catch {
+                  // ignore
+                }
+              }}
+              className="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                borderColor: 'var(--border-hairline)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              <Copy className="h-3 w-3" />
+              <span>Copy</span>
+            </button>
+            <a
+              href={shareBanner.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold text-white"
+              style={{ backgroundColor: 'var(--accent)' }}
+            >
+              <ExternalLink className="h-3 w-3" />
+              <span>Open</span>
+            </a>
+            <button type="button" onClick={() => setShareBanner(null)} aria-label="Close share banner">
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {replayStep && (
-        <div className="no-print flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2 text-xs">
+        <div className="no-print flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2 text-xs">
           <span role="status">
-            Replaying step {replayIndex + 1}: <strong>{replayStep.title}</strong>
+            Replaying {activeVersionNum ? <strong>v{activeVersionNum} · </strong> : ''}step {replayIndex + 1}:{' '}
+            <strong>{replayStep.title}</strong>
           </span>
-          <button
-            type="button"
-            onClick={() => setReplay(null)}
-            className="shrink-0 font-semibold text-[var(--accent-ink)] underline"
-          >
-            Back to latest
-          </button>
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            {activeArtifact && !activeArtifact.image && replayStep.snapshotMarkdown !== undefined && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const targetId = activeArtifact.id
+                    if (onRestoreArtifactVersion) {
+                      onRestoreArtifactVersion(targetId, replayStep.snapshotMarkdown!, currentVersionLabel)
+                    } else {
+                      onUpdateArtifactMarkdown(targetId, replayStep.snapshotMarkdown!)
+                    }
+                    setReplay(null)
+                    setExportNotice(`Restored ${currentVersionLabel} as the latest Live version.`)
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md px-2.5 py-0.5 text-[11px] font-semibold text-white transition-opacity hover:opacity-90"
+                  style={{ backgroundColor: 'var(--accent)' }}
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span>Restore as latest</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleShareArtifact(activeArtifact, displayedMarkdown, currentVersionLabel)
+                  }
+                  className="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold hover:border-[var(--accent)]"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: 'var(--border-hairline)',
+                  }}
+                >
+                  <Share2 className="h-3 w-3" style={{ color: 'var(--accent)' }} />
+                  <span>Share {currentVersionLabel}</span>
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => setReplay(null)}
+              className="shrink-0 font-semibold text-[var(--accent-ink)] underline"
+            >
+              Back to latest
+            </button>
+          </div>
         </div>
       )}
 
@@ -482,17 +778,18 @@ export function WorkspacePanel({
               </span>
             </div>
 
-            <textarea
+            <CodeEditor
               value={displayedMarkdown}
+              language="markdown"
+              aria-label="MDE Markdown source"
               onChange={(e) => {
                 if (activeArtifact && !replayStep) {
                   onUpdateArtifactMarkdown(activeArtifact.id, e.target.value)
                 }
               }}
               readOnly={!activeArtifact || replayStep !== undefined}
-              spellCheck={false}
               placeholder="MDE Markdown source..."
-              className="w-full flex-1 resize-none bg-transparent p-4 font-mono text-xs leading-relaxed outline-none"
+              className="min-h-0 flex-1 text-xs leading-relaxed [--editor-padding:1rem]"
             />
 
             {diagnostics.length > 0 && (
@@ -560,16 +857,12 @@ export function WorkspacePanel({
                   <div className="p-2.5 space-y-1">
                     {step.command && (
                       <div className="text-[11px]" style={{ color: 'var(--accent)' }}>
-                        $ {step.command}
+                        <CodePreview inline value={`$ ${step.command}`} language="bash" />
                       </div>
                     )}
                     {step.output && (
-                      <pre
-                        className="whitespace-pre-wrap text-[11px] leading-relaxed"
-                        style={{ color: 'var(--text-secondary)' }}
-                      >
-                        {step.output}
-                      </pre>
+                      <CodePreview value={step.output} language={structuredOutputLanguage(step.output)}
+                        className="text-[11px] leading-relaxed" />
                     )}
                   </div>
                 </div>
@@ -636,41 +929,183 @@ export function WorkspacePanel({
             ) : (
               artifacts.map((art) => {
                 const isArtEmail = art.category === 'email'
+                const isArtActive = art.id === activeArtifact?.id
+                const isEditingArt = editingArtId === art.id
                 return (
                   <div
                     key={art.id}
-                    className="rounded-xl border p-3.5 space-y-2.5"
+                    className="rounded-xl border p-3.5 space-y-2.5 transition-colors"
                     style={{
                       backgroundColor: 'var(--bg-subtle)',
-                      borderColor: 'var(--border-hairline)',
+                      borderColor: isArtActive ? 'var(--accent)' : 'var(--border-hairline)',
                     }}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="truncate text-xs font-semibold">{art.title}</div>
-                        <div
-                          className="mt-0.5 font-mono text-[11px]"
-                          style={{ color: 'var(--text-muted)' }}
-                        >
-                          {art.filename} · {((art.image ? imageByteSize(art.image) : art.markdown.length) / 1024).toFixed(1)} KB
+                    {isEditingArt ? (
+                      <div className="space-y-2">
+                        <div className="grid gap-2 sm:grid-cols-2">
+                          <input
+                            type="text"
+                            value={editArtTitle}
+                            onChange={(e) => setEditArtTitle(e.target.value)}
+                            placeholder="Document title"
+                            className="rounded-lg border px-2.5 py-1.5 text-xs outline-none focus:border-[var(--accent)]"
+                            style={{
+                              backgroundColor: 'var(--bg-surface)',
+                              borderColor: 'var(--border-hairline)',
+                            }}
+                          />
+                          <input
+                            type="text"
+                            value={editArtFile}
+                            onChange={(e) => setEditArtFile(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && onRenameArtifact) {
+                                onRenameArtifact(art.id, editArtTitle, editArtFile)
+                                setEditingArtId(null)
+                              }
+                              if (e.key === 'Escape') setEditingArtId(null)
+                            }}
+                            placeholder="filename.md"
+                            className="rounded-lg border px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[var(--accent)]"
+                            style={{
+                              backgroundColor: 'var(--bg-surface)',
+                              borderColor: 'var(--border-hairline)',
+                            }}
+                          />
+                        </div>
+                        <div className="flex justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setEditingArtId(null)}
+                            className="rounded-lg border px-2.5 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+                            style={{ borderColor: 'var(--border-hairline)' }}
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onRenameArtifact?.(art.id, editArtTitle, editArtFile)
+                              setEditingArtId(null)
+                            }}
+                            className="rounded-lg px-2.5 py-1 text-[11px] font-semibold text-white"
+                            style={{ backgroundColor: 'var(--accent)' }}
+                          >
+                            Save
+                          </button>
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setReplay(null)
-                          onSelectArtifact(art.id)
-                          onChangeTab(isArtEmail ? 'email' : 'preview')
-                        }}
-                        className="shrink-0 rounded-lg border px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--bg-hover)]"
-                        style={{
-                          backgroundColor: 'var(--bg-surface)',
-                          borderColor: 'var(--border-hairline)',
-                        }}
-                      >
-                        Open
-                      </button>
-                    </div>
+                    ) : (
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="truncate text-xs font-semibold">{art.title}</span>
+                            <span
+                              className="rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase"
+                              style={{
+                                backgroundColor: 'var(--bg-hover)',
+                                color: 'var(--text-secondary)',
+                              }}
+                            >
+                              {art.category}
+                            </span>
+                            {isArtActive && (
+                              <span
+                                className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                                style={{
+                                  backgroundColor: 'var(--accent-soft)',
+                                  color: 'var(--accent-ink)',
+                                }}
+                              >
+                                Active
+                              </span>
+                            )}
+                          </div>
+                          <div
+                            className="mt-0.5 font-mono text-[11px]"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            {art.filename} · {((art.image ? imageByteSize(art.image) : art.markdown.length) / 1024).toFixed(1)} KB ·{' '}
+                            {new Date(art.updatedAt).toLocaleTimeString('en-US', {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </div>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-1">
+                          {!art.image && (
+                            <button
+                              type="button"
+                              title="Share preview link"
+                              onClick={() => void handleShareArtifact(art, art.markdown, 'Live')}
+                              className="rounded-lg p-1.5 hover:bg-[var(--bg-hover)]"
+                              style={{ color: 'var(--text-muted)' }}
+                            >
+                              <Share2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          {onRenameArtifact && (
+                            <button
+                              type="button"
+                              title="Rename file"
+                              onClick={() => {
+                                setEditingArtId(art.id)
+                                setEditArtTitle(art.title)
+                                setEditArtFile(art.filename)
+                              }}
+                              className="rounded-lg p-1.5 hover:bg-[var(--bg-hover)]"
+                              style={{ color: 'var(--text-muted)' }}
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          {onDuplicateArtifact && !art.image && (
+                            <button
+                              type="button"
+                              title="Duplicate / Fork file"
+                              onClick={() => {
+                                setReplay(null)
+                                onDuplicateArtifact(art.id)
+                              }}
+                              className="rounded-lg p-1.5 hover:bg-[var(--bg-hover)]"
+                              style={{ color: 'var(--text-muted)' }}
+                            >
+                              <Copy className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          {onDeleteArtifact && (
+                            <button
+                              type="button"
+                              title="Delete file"
+                              onClick={() => {
+                                if (replay?.artifactId === art.id) setReplay(null)
+                                onDeleteArtifact(art.id)
+                              }}
+                              className="rounded-lg p-1.5 hover:bg-red-500/10 hover:text-red-500"
+                              style={{ color: 'var(--text-muted)' }}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setReplay(null)
+                              onSelectArtifact(art.id)
+                              onChangeTab(isArtEmail ? 'email' : 'preview')
+                            }}
+                            className="rounded-lg border px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--bg-hover)]"
+                            style={{
+                              backgroundColor: 'var(--bg-surface)',
+                              borderColor: 'var(--border-hairline)',
+                            }}
+                          >
+                            Open
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     {art.image ? (
                       <a
@@ -740,59 +1175,314 @@ export function WorkspacePanel({
         )}
       </div>
 
-      {/* Slim Bottom Step Replay Bar */}
-      {steps.length > 0 && (
-        <div
-          className="no-print flex h-8 shrink-0 items-center gap-2.5 border-t px-3"
-          style={{
-            backgroundColor: 'var(--bg-subtle)',
-            borderColor: 'var(--border-hairline)',
-          }}
-        >
-          <span className="shrink-0 text-[10px] font-medium uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
-            Replay
-          </span>
-          <div className="flex flex-1 items-center gap-1">
-            {steps.map((s, idx) => {
-              const selected =
-                replayIndex === idx || (!replayStep && idx === steps.length - 1)
-              return (
-                <button
-                  key={s.id}
-                  type="button"
-                  title={`${idx + 1}. ${s.title}`}
-                  onClick={() => {
-                    if (idx === steps.length - 1) {
-                      setReplay(null)
-                      return
-                    }
-                    const artifact = s.artifactId
-                      ? artifacts.find(item => item.id === s.artifactId)
-                      : activeArtifact
-                    if (s.snapshotMarkdown === undefined || !artifact) {
-                      onChangeTab('log')
-                      return
-                    }
-                    onSelectArtifact(artifact.id)
-                    setReplay({ artifactId: artifact.id, stepId: s.id })
-                  }}
-                  className="h-1.5 flex-1 rounded-full transition-all"
+      {/* Scalable Bottom Version Replay Bar + History Popover */}
+      {steps.length > 0 && (() => {
+        // Collect only cleanly rendered (valid) document versions
+        const versions: Array<{
+          version: number
+          stepIdx: number
+          step: AgentStep
+          artifact: Artifact
+        }> = []
+        const prevByArtifact = new Map<string, string>()
+
+        steps.forEach((s, idx) => {
+          if (s.snapshotMarkdown === undefined) return
+          if (s.status !== 'done') return
+          const art = s.artifactId
+            ? artifacts.find((item) => item.id === s.artifactId)
+            : activeArtifact
+          if (!art) return
+          if (replayScope === 'file' && activeArtifact && art.id !== activeArtifact.id) return
+          if (validateMde(s.snapshotMarkdown).length > 0) return
+          if (prevByArtifact.get(art.id) === s.snapshotMarkdown) return
+          prevByArtifact.set(art.id, s.snapshotMarkdown)
+          versions.push({
+            version: versions.length + 1,
+            stepIdx: idx,
+            step: s,
+            artifact: art,
+          })
+        })
+
+        const currentVerIdx = replayStep
+          ? versions.findIndex((v) => v.step.id === replayStep.id)
+          : versions.length - 1
+
+        const openVersion = (v: (typeof versions)[number], isLatest: boolean) => {
+          onSelectArtifact(v.artifact.id)
+          if (effectiveTab === 'log' || effectiveTab === 'files') {
+            onChangeTab(v.artifact.category === 'email' ? 'email' : 'preview')
+          }
+          if (isLatest && v.artifact.id === activeArtifact?.id && v.step.snapshotMarkdown === v.artifact.markdown) {
+            setReplay(null)
+          } else {
+            setReplay({ artifactId: v.artifact.id, stepId: v.step.id })
+          }
+          setHistoryOpen(false)
+        }
+
+        const goPrev = () => {
+          if (versions.length === 0) return
+          const nextIdx = currentVerIdx > 0 ? currentVerIdx - 1 : 0
+          openVersion(versions[nextIdx], false)
+        }
+
+        const goNext = () => {
+          if (versions.length === 0) return
+          if (currentVerIdx >= versions.length - 1) {
+            setReplay(null)
+            return
+          }
+          const nextIdx = currentVerIdx + 1
+          openVersion(versions[nextIdx], nextIdx === versions.length - 1)
+        }
+
+        return (
+          <div
+            className="no-print relative flex h-9 shrink-0 items-center gap-2 border-t px-2.5"
+            style={{
+              backgroundColor: 'var(--bg-subtle)',
+              borderColor: 'var(--border-hairline)',
+            }}
+          >
+            {/* Version History Popover */}
+            {historyOpen && (
+              <div
+                className="absolute right-2.5 bottom-10 z-40 w-80 max-w-[calc(100%-1.25rem)] overflow-hidden rounded-xl border shadow-xl"
+                style={{
+                  backgroundColor: 'var(--bg-surface)',
+                  borderColor: 'var(--border-hairline)',
+                }}
+              >
+                <div
+                  className="flex items-center justify-between border-b px-3 py-2 text-[11px] font-semibold"
                   style={{
-                    backgroundColor: selected
-                      ? 'var(--accent)'
-                      : s.status === 'done'
-                        ? 'var(--border-strong)'
-                        : 'var(--border-hairline)',
+                    backgroundColor: 'var(--bg-subtle)',
+                    borderColor: 'var(--border-hairline)',
                   }}
-                />
-              )
-            })}
+                >
+                  <div className="flex items-center gap-1.5">
+                    <History className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
+                    <span>Version History ({versions.length})</span>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    {artifacts.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => setReplayScope((s) => (s === 'file' ? 'all' : 'file'))}
+                        className="rounded-md border px-1.5 py-0.5 text-[10px] font-medium hover:border-[var(--accent)]"
+                        style={{
+                          backgroundColor: 'var(--bg-surface)',
+                          borderColor: 'var(--border-hairline)',
+                          color: 'var(--text-secondary)',
+                        }}
+                      >
+                        {replayScope === 'file' ? 'This file' : 'All files'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setHistoryOpen(false)}
+                      className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="max-h-64 overflow-y-auto p-1.5 space-y-1">
+                  {versions.length === 0 ? (
+                    <div className="py-6 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
+                      No saved document versions yet
+                    </div>
+                  ) : (
+                    [...versions].reverse().map((v, revIdx) => {
+                      const isLatest = revIdx === 0
+                      const isSelected =
+                        (replayStep && replayStep.id === v.step.id) || (!replayStep && isLatest)
+                      return (
+                        <div
+                          key={v.step.id}
+                          className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs transition-colors"
+                          style={{
+                            backgroundColor: isSelected ? 'var(--accent-soft)' : 'transparent',
+                          }}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => openVersion(v, isLatest)}
+                            className="min-w-0 flex-1 text-left"
+                          >
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className="rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold"
+                                style={{
+                                  backgroundColor: isSelected ? 'var(--accent)' : 'var(--bg-subtle)',
+                                  color: isSelected ? '#ffffff' : 'var(--text-primary)',
+                                }}
+                              >
+                                v{v.version}
+                              </span>
+                              <span className="truncate font-medium">{v.step.title}</span>
+                              {isLatest && (
+                                <span className="text-[10px] font-semibold" style={{ color: 'var(--accent)' }}>
+                                  Latest
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-0.5 truncate font-mono text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                              {replayScope === 'all' ? `${v.artifact.filename} · ` : ''}
+                              {((v.step.snapshotMarkdown?.length ?? 0) / 1024).toFixed(1)} KB ·{' '}
+                              {new Date(v.step.finishedAt ?? v.step.startedAt).toLocaleTimeString('en-US', {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
+                            </div>
+                          </button>
+                          {!v.artifact.image && v.step.snapshotMarkdown && (
+                            <div className="flex shrink-0 items-center gap-0.5">
+                              {!isLatest && (
+                                <button
+                                  type="button"
+                                  title={`Restore v${v.version} as latest`}
+                                  onClick={() => {
+                                    const targetId = activeArtifact?.id ?? v.artifact.id
+                                    if (onRestoreArtifactVersion) {
+                                      onRestoreArtifactVersion(targetId, v.step.snapshotMarkdown!, `v${v.version}`)
+                                    } else {
+                                      onUpdateArtifactMarkdown(targetId, v.step.snapshotMarkdown!)
+                                    }
+                                    setReplay(null)
+                                    setHistoryOpen(false)
+                                    setExportNotice(`Restored v${v.version} as the latest Live version.`)
+                                  }}
+                                  className="rounded-md p-1 hover:bg-[var(--bg-hover)]"
+                                  style={{ color: 'var(--accent)' }}
+                                >
+                                  <RotateCcw className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                title={`Share v${v.version}`}
+                                onClick={() => {
+                                  void handleShareArtifact(v.artifact, v.step.snapshotMarkdown!, `v${v.version}`)
+                                  setHistoryOpen(false)
+                                }}
+                                className="rounded-md p-1 hover:bg-[var(--bg-hover)]"
+                                style={{ color: 'var(--text-muted)' }}
+                              >
+                                <Share2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )
+                    })
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Left: Prev / Next controls */}
+            {versions.length > 0 ? (
+              <>
+                <div className="flex shrink-0 items-center gap-0.5">
+                  <button
+                    type="button"
+                    onClick={goPrev}
+                    disabled={currentVerIdx <= 0}
+                    title="Previous version"
+                    className="rounded p-1 hover:bg-[var(--bg-hover)] disabled:opacity-30"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={goNext}
+                    disabled={!replayStep}
+                    title="Next version"
+                    className="rounded p-1 hover:bg-[var(--bg-hover)] disabled:opacity-30"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                {/* Middle: Horizontally scrollable version chips (never squished even with 50+ versions) */}
+                <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto py-0.5">
+                  {versions.map((v, idx) => {
+                    const isLatest = idx === versions.length - 1
+                    const selected =
+                      (replayStep && replayStep.id === v.step.id) || (!replayStep && isLatest)
+                    return (
+                      <button
+                        key={v.step.id}
+                        type="button"
+                        onClick={() => openVersion(v, isLatest)}
+                        title={`v${v.version} · ${v.artifact.filename} · ${v.step.title}`}
+                        className="shrink-0 rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold transition-all"
+                        style={{
+                          backgroundColor: selected
+                            ? 'var(--accent)'
+                            : 'color-mix(in srgb, var(--accent) 14%, var(--bg-surface))',
+                          color: selected ? '#ffffff' : 'var(--accent-ink)',
+                          border: selected
+                            ? '1px solid var(--accent)'
+                            : '1px solid color-mix(in srgb, var(--accent) 35%, transparent)',
+                        }}
+                      >
+                        v{v.version}
+                      </button>
+                    )
+                  })}
+                </div>
+              </>
+            ) : (
+              <span className="flex-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                {isRunning ? `Running (${steps.length} steps)…` : `${steps.length} execution step(s)`}
+              </span>
+            )}
+
+            {/* Right: History Popover Trigger + Live status */}
+            <div className="flex shrink-0 items-center gap-1">
+              {replayStep && (
+                <button
+                  type="button"
+                  onClick={() => setReplay(null)}
+                  className="rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white"
+                  style={{ backgroundColor: 'var(--accent)' }}
+                >
+                  Live
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setHistoryOpen((o) => !o)}
+                title="Open version history"
+                className="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[10px] font-medium hover:border-[var(--accent)]"
+                style={{
+                  backgroundColor: historyOpen ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                  borderColor: historyOpen ? 'var(--accent)' : 'var(--border-hairline)',
+                  color: historyOpen ? 'var(--accent-ink)' : 'var(--text-secondary)',
+                }}
+              >
+                <History className="h-3 w-3" />
+                <span>
+                  {replayStep
+                    ? `v${currentVerIdx + 1}/${versions.length}`
+                    : versions.length > 0
+                      ? `v${versions.length} · Live`
+                      : 'History'}
+                </span>
+              </button>
+            </div>
           </div>
-          <span className="shrink-0 font-mono text-[10px]" style={{ color: 'var(--text-muted)' }}>
-            {replayStep !== undefined ? `${replayIndex + 1}/${steps.length}` : 'Live'}
-          </span>
-        </div>
-      )}
+        )
+      })()}
     </section>
   )
 }

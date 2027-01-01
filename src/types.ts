@@ -19,14 +19,61 @@ export type ToolKind =
   | 'export'
   | 'mcp'
 
+export interface McpToolAnnotations {
+  title?: string
+  readOnlyHint?: boolean
+  destructiveHint?: boolean
+  idempotentHint?: boolean
+  openWorldHint?: boolean
+}
+
+export interface McpToolPropertySchema {
+  type?: string
+  description?: string
+  enum?: string[]
+  default?: unknown
+  items?: { type?: string }
+}
+
 export interface McpToolSchema {
   name: string
+  title?: string
   description: string
   inputSchema: {
     type: 'object'
-    properties: Record<string, { type: string; description?: string; enum?: string[] }>
+    properties: Record<string, McpToolPropertySchema>
     required?: string[]
   }
+  annotations?: McpToolAnnotations
+}
+
+export interface McpResourceSchema {
+  uri: string
+  name: string
+  title?: string
+  description?: string
+  mimeType?: string
+  size?: number
+}
+
+export interface McpPromptArgument {
+  name: string
+  description?: string
+  required?: boolean
+}
+
+export interface McpPromptSchema {
+  name: string
+  title?: string
+  description?: string
+  arguments?: McpPromptArgument[]
+}
+
+export interface McpCapabilities {
+  tools?: boolean
+  resources?: boolean
+  prompts?: boolean
+  logging?: boolean
 }
 
 export interface McpServerConfig {
@@ -39,7 +86,15 @@ export interface McpServerConfig {
   headers?: Record<string, string>
   status: 'connected' | 'disconnected' | 'error'
   lastError?: string
+  protocolVersion?: string
+  serverInfo?: { name?: string; version?: string }
+  capabilities?: McpCapabilities
+  instructions?: string
   tools: McpToolSchema[]
+  resources?: McpResourceSchema[]
+  prompts?: McpPromptSchema[]
+  disabledTools?: string[]
+  lastLatencyMs?: number
   addedAt: number
 }
 
@@ -114,6 +169,17 @@ export interface ChatMessage {
   isStreaming?: boolean
 }
 
+export interface PendingRunCheckpoint {
+  prompt: string
+  mode: AgentMode
+  assistantMsgId: string
+  startedAt: number
+  interruptedAt?: number
+  provider: LlmProvider
+  remoteJobId?: string
+  workerUrl?: string
+}
+
 export interface TaskSession {
   id: string
   title: string
@@ -125,6 +191,7 @@ export interface TaskSession {
   messages: ChatMessage[]
   artifacts: Artifact[]
   activeArtifactId: string | null
+  pendingRun?: PendingRunCheckpoint
 }
 
 export type LlmProvider = 'builtin' | 'openai' | 'gemini' | 'custom'
@@ -152,4 +219,6 @@ export interface AgentSettings {
   theme: MdeTheme
   allowDemos: boolean
   showDiagnostics: boolean
+  backgroundNotifications?: boolean
+  backgroundWorkerUrl?: string
 }

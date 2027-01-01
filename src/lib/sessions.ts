@@ -46,32 +46,49 @@ export function restoreSessions(input: unknown): TaskSession[] {
       typeof a.filename === 'string' && typeof a.title === 'string')) return false
     seen.add(s.id)
     return true
-  }).map(session => ({
-    ...session,
-    status: session.status === 'running' ? 'error' : session.status,
-    artifacts: session.artifacts.flatMap(artifact => {
-      if (artifact.category === 'image') return isRasterImage(artifact.image) ? [artifact] : []
-      return artifact.image ? [{ ...artifact, image: undefined }] : [artifact]
-    }),
-    messages: session.messages.map(message => ({
-      ...message,
-      isStreaming: false,
-      suggestions: Array.isArray(message.suggestions?.items) && message.suggestions.items.length <= 3 &&
-          message.suggestions.items.every(item => typeof item === 'string' && item.trim() && item.length <= 100) &&
-          (message.suggestions.artifactId === undefined || typeof message.suggestions.artifactId === 'string') ?
-        message.suggestions : undefined,
-      plan: message.plan?.map(item => ({
-        ...item,
-        outline: Array.isArray(item.outline) && item.outline.length <= 4 &&
-          item.outline.every(line => typeof line === 'string' && line.length <= 180) ? item.outline : undefined,
+  }).map(session => {
+    const validPending =
+      session.pendingRun &&
+      typeof session.pendingRun.prompt === 'string' &&
+      typeof session.pendingRun.assistantMsgId === 'string' &&
+      Number.isFinite(session.pendingRun.startedAt)
+        ? session.pendingRun
+        : undefined
+    const hasRemoteJob = Boolean(validPending?.remoteJobId && validPending?.workerUrl)
+    const wasInterruptedLocally = session.status === 'running' && !hasRemoteJob
+
+    return {
+      ...session,
+      status: wasInterruptedLocally ? 'error' : session.status,
+      pendingRun: validPending
+        ? wasInterruptedLocally
+          ? { ...validPending, interruptedAt: validPending.interruptedAt ?? Date.now() }
+          : validPending
+        : undefined,
+      artifacts: session.artifacts.flatMap(artifact => {
+        if (artifact.category === 'image') return isRasterImage(artifact.image) ? [artifact] : []
+        return artifact.image ? [{ ...artifact, image: undefined }] : [artifact]
+      }),
+      messages: session.messages.map(message => ({
+        ...message,
+        isStreaming: hasRemoteJob && session.status === 'running' ? Boolean(message.isStreaming) : false,
+        suggestions: Array.isArray(message.suggestions?.items) && message.suggestions.items.length <= 3 &&
+            message.suggestions.items.every(item => typeof item === 'string' && item.trim() && item.length <= 100) &&
+            (message.suggestions.artifactId === undefined || typeof message.suggestions.artifactId === 'string') ?
+          message.suggestions : undefined,
+        plan: message.plan?.map(item => ({
+          ...item,
+          outline: Array.isArray(item.outline) && item.outline.length <= 4 &&
+            item.outline.every(line => typeof line === 'string' && line.length <= 180) ? item.outline : undefined,
+        })),
+        attachments: message.attachments?.map(file => ({
+          ...file,
+          image: isRasterImage(file.image) && imageByteSize(file.image) <= MAX_ATTACHMENT_BYTES ? file.image : undefined,
+        })),
+        steps: message.steps?.map(step => step.status === 'running' && !hasRemoteJob
+          ? { ...step, status: 'error' as const, output: 'Interrupted before completion.' }
+          : step),
       })),
-      attachments: message.attachments?.map(file => ({
-        ...file,
-        image: isRasterImage(file.image) && imageByteSize(file.image) <= MAX_ATTACHMENT_BYTES ? file.image : undefined,
-      })),
-      steps: message.steps?.map(step => step.status === 'running'
-        ? { ...step, status: 'error' as const, output: 'Interrupted before completion.' }
-        : step),
-    })),
-  }))
+    }
+  })
 }

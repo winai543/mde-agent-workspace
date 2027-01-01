@@ -1,5 +1,5 @@
 import type { MdeTheme } from '../types'
-import { compileEmailPreview, validateMde } from './mde'
+import { compileEmailPreview, validateMde } from './mde.ts'
 
 export async function runDocumentTool(toolName: 'mde_validate' | 'mde_compile_email', md: string, theme: MdeTheme) {
   if (toolName === 'mde_validate') {

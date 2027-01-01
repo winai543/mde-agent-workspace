@@ -17,17 +17,20 @@ import {
   Check,
   Plug,
   History,
+  Square,
 } from 'lucide-react'
 import type { AgentSettings, MdeTheme, TaskSession } from '../types'
 
 interface SidebarProps {
   sessions: TaskSession[]
   activeSessionId: string | null
+  unreadSessionIds?: Set<string>
   settings: AgentSettings
   isOpen: boolean
   onClose: () => void
   onNewTask: () => void
   onSelectSession: (id: string) => void
+  onStopSession?: (id: string) => void
   onDeleteSession: (id: string) => void
   onRenameSession: (id: string, title: string) => void
   onTogglePinSession: (id: string) => void
@@ -41,11 +44,13 @@ interface SidebarProps {
 export function Sidebar({
   sessions,
   activeSessionId,
+  unreadSessionIds,
   settings,
   isOpen,
   onClose,
   onNewTask,
   onSelectSession,
+  onStopSession,
   onDeleteSession,
   onRenameSession,
   onTogglePinSession,
@@ -183,6 +188,7 @@ export function Sidebar({
             {filtered.map((session) => {
               const isActive = session.id === activeSessionId
               const isEditing = editingId === session.id
+              const isUnread = Boolean(unreadSessionIds?.has(session.id))
               return (
                 <li key={session.id} className="group relative">
                   {isEditing ? (
@@ -255,19 +261,32 @@ export function Sidebar({
                           )}
                         </span>
                         <div className="min-w-0 flex-1 pr-12">
-                          <div className="truncate text-xs font-medium">
-                            {session.title}
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate text-xs font-medium">{session.title}</span>
+                            {isUnread && (
+                              <span
+                                title="Completed in background"
+                                className="h-2 w-2 shrink-0 rounded-full"
+                                style={{ backgroundColor: 'var(--accent)' }}
+                              />
+                            )}
                           </div>
                           <div
                             className="mt-0.5 flex items-center gap-2 text-[11px]"
                             style={{ color: 'var(--text-muted)' }}
                           >
-                            <span>
-                              {new Date(session.updatedAt).toLocaleTimeString('en-US', {
-                                hour: '2-digit',
-                                minute: '2-digit',
-                              })}
-                            </span>
+                            {session.status === 'running' ? (
+                              <span style={{ color: 'var(--accent)' }}>
+                                {session.pendingRun?.remoteJobId ? 'Worker running…' : 'Running…'}
+                              </span>
+                            ) : (
+                              <span>
+                                {new Date(session.updatedAt).toLocaleTimeString('en-US', {
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })}
+                              </span>
+                            )}
                             {session.artifacts.length > 0 && (
                               <span className="inline-flex items-center gap-0.5">
                                 <FileCode2 className="h-3 w-3" />
@@ -279,6 +298,19 @@ export function Sidebar({
                       </button>
 
                       <div className="absolute top-1.5 right-1.5 flex items-center gap-0.5 rounded-lg opacity-0 transition-opacity group-hover:opacity-100" style={{ backgroundColor: isActive ? 'var(--bg-surface)' : 'var(--bg-sidebar)' }}>
+                        {session.status === 'running' && onStopSession && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              onStopSession(session.id)
+                            }}
+                            title="Stop running task"
+                            className="rounded-md p-1 text-red-500 hover:bg-red-500/10"
+                          >
+                            <Square className="h-3 w-3 fill-current" />
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={(e) => {

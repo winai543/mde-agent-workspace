@@ -27,6 +27,14 @@ The built-in engine runs templates, keyword matching, and local tools in the bro
 
 Pick a mode in the composer or leave it on **Auto**. Attach CSV, Markdown, text, code, or supported images when the task needs source material. Each message accepts up to four attachments of 2 MB each.
 
+In Built-in mode, each text attachment gets its own file in **Files**. CSV reports calculate numeric summaries across all rows, preview up to 25 rows, and plot up to 12 numeric values. Blank cells stay separate from zeroes. Text and code previews show up to 8,000 characters. Markdown imports keep the full source.
+
+For a specific CSV calculation, attach the source file and send `Sum "Revenue" by "Region"` or `ค่าเฉลี่ย "ยอดขาย" แยกตาม "ภูมิภาค"`. Use the column names from the header. Built-in supports sum, average, min, max, and nonblank count. Use `ค้นหา "ข้อความ"` to locate exact text anywhere in the active document. With model tools enabled, the model can also search or read past the preview of a text attachment or the active document.
+
+**Regenerate** can reuse the last request’s text attachments while the tab stays open. After a reload, reattach missing files before sending again. The original text uploads are kept in memory for retries. Generated documents and their snapshots can still contain uploaded content.
+
+For a precise Built-in edit, try `Replace "Draft" with "Final"` or `เปลี่ยน "ฉบับร่าง" เป็น "ฉบับจริง"`. The text must occur exactly once. To append a chart, try `เพิ่มกราฟ: ม.ค.=20, ก.พ.=35`.
+
 | Mode | What you can make |
 | --- | --- |
 | **Dashboard** | Reports with KPI cards, sparklines, comparison charts, sortable tables, and checklists |
@@ -110,7 +118,7 @@ Open **Usage & Logs** in the sidebar. Filter by time, provider, model, role, sta
 
 ## MCP Hub
 
-Open **MCP** in the header to see the four built-in servers and ten tools. You can enable or disable servers, test individual tools, and review or clear stored memory.
+Open **MCP** in the header to manage the four built-in servers (eleven tools, plus built-in resources and prompt templates) and any external Streamable HTTP servers. You can search across servers and tools, enable or disable individual servers or tools, test tools with a generated form or raw JSON, read MCP resources, render MCP prompts into chat, and review, edit, or clear stored memory.
 
 <details>
 <summary>See the MCP Hub</summary>
@@ -130,6 +138,14 @@ For an external server, choose **Install External MCP**, enter its URL, or impor
 ```
 
 The server must be running and accept Streamable HTTP POST requests from the browser origin. Local stdio commands are unsupported. If the server uses sessions, allow the `Mcp-Session-Id` request header and expose the corresponding response header through CORS.
+
+### Playwright Browser MCP
+
+Install Chrome or Chromium and run `npm run mcp:browser`. In **MCP Hub**, refresh **Browser Automation** at `http://127.0.0.1:8788/mcp`.
+
+The server uses Playwright with the installed browser and the existing `.browser-mcp-profile` directory. It keeps that profile's cookies and site storage across restarts. Stop the previous server before starting the new one so that only one browser owns the profile. Set `MDE_CHROME_PATH` for a browser in a custom location or `MDE_BROWSER_PROFILE_DIR` for a separate automation profile.
+
+Run `npm run test:browser-mcp` to check the server with a real browser and a local test page. The test uses a temporary profile.
 
 ## Data and trust
 

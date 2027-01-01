@@ -181,6 +181,8 @@ export async function printCompiledEmail(source: string, title: string, theme: M
     const css = printDocument.createElement('style')
     css.textContent = `@media print {
       @page { margin: 12mm; }
+      /* Use plain paper for the email canvas while retaining colors inside the message. */
+      html, body, body > [aria-roledescription="email"] { background: #fff !important; }
       body { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
       /* MJML wraps the message in a single-cell table and an inline column. */
       [aria-roledescription="email"] > div > table[role="presentation"],

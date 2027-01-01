@@ -1,9 +1,12 @@
 node_modules
 dist
+.worker-jobs/
+.browser-mcp-profile/
 .DS_Store
 *.local
 .env
 .env.*
+!.env.example
 *.tsbuildinfo
 *.log
 coverage/

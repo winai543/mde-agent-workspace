@@ -1,20 +1,25 @@
 import { useEffect, useRef, useState } from 'react'
 import {
+  AlertCircle,
   BarChart3,
   Check,
   Copy,
   FileCode2,
   ImageIcon,
   Layers,
+  Loader2,
   Mail,
   PanelLeftOpen,
   PanelRightOpen,
   Paperclip,
+  Play,
   Plug,
   Presentation,
   RotateCcw,
   Settings,
   Sparkles,
+  Square,
+  X,
 } from 'lucide-react'
 import type {
   AgentMode,
@@ -28,14 +33,26 @@ import type {
   TaskSession,
 } from './types'
 import { openSessionStore, readStoredSessions, restoreSessions, writeStoredSessions } from './lib/sessions'
+import { mergeSettingsWithEnv, readEnvSettings } from './lib/envSettings'
+import { decodeSharedPreview, type SharedPreviewPayload } from './lib/sharePreview'
+import { SharedPreviewPage } from './components/SharedPreviewPage'
+import {
+  SessionRunRegistry,
+  cancelRemoteJob,
+  createWorkspaceSyncChannel,
+  notifyBackgroundTask,
+  pollRemoteJob,
+  submitRemoteJob,
+} from './lib/backgroundRunner'
 import { imageByteSize, imageDataUrl, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, readRasterFile } from './lib/images'
 import { STARTER_TASKS } from './lib/scenarios'
-import { runAgentTask } from './lib/agentEngine'
+import { ensureUniqueFilename, runAgentTask } from './lib/agentEngine'
 import { getLlmModel } from './lib/llmSettings'
 import { getRoleModel, getWorkflow, suggestLlmFollowups } from './lib/llmWorkflow'
 import { formatCachedTokens } from './lib/llmClient'
 import { downloadFile } from './lib/mde'
 import {
+  discoverExternalMcpServer,
   getActiveMcpTools,
   loadMcpServers,
   saveMcpServers,
@@ -77,11 +94,31 @@ function loadSessions(): TaskSession[] {
 }
 
 function loadSettings(): AgentSettings {
+  const envPatch = readEnvSettings({
+    DEV: import.meta.env.DEV,
+    VITE_LLM_PROVIDER: import.meta.env.VITE_LLM_PROVIDER,
+    VITE_LLM_API_KEY: import.meta.env.VITE_LLM_API_KEY,
+    VITE_LLM_MODEL: import.meta.env.VITE_LLM_MODEL,
+    VITE_LLM_BASE_URL: import.meta.env.VITE_LLM_BASE_URL,
+    VITE_LLM_IMAGE_MODEL: import.meta.env.VITE_LLM_IMAGE_MODEL,
+    VITE_OPENAI_API_MODE: import.meta.env.VITE_OPENAI_API_MODE,
+    VITE_GEMINI_API_VERSION: import.meta.env.VITE_GEMINI_API_VERSION,
+    VITE_WORKFLOW_ENABLED: import.meta.env.VITE_WORKFLOW_ENABLED,
+    VITE_PLANNER_MODEL: import.meta.env.VITE_PLANNER_MODEL,
+    VITE_SUGGESTIONS_MODEL: import.meta.env.VITE_SUGGESTIONS_MODEL,
+    VITE_SUGGESTIONS_ENABLED: import.meta.env.VITE_SUGGESTIONS_ENABLED,
+    VITE_APP_THEME: import.meta.env.VITE_APP_THEME,
+    VITE_SYSTEM_PROMPT: import.meta.env.VITE_SYSTEM_PROMPT,
+    VITE_ALLOW_DEMOS: import.meta.env.VITE_ALLOW_DEMOS,
+    VITE_BACKGROUND_WORKER_URL: import.meta.env.VITE_BACKGROUND_WORKER_URL,
+    VITE_BACKGROUND_NOTIFICATIONS: import.meta.env.VITE_BACKGROUND_NOTIFICATIONS,
+  })
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY)
-    return raw ? { ...DEFAULT_SETTINGS, ...JSON.parse(raw), apiKey: '' } : DEFAULT_SETTINGS
+    const saved = raw ? (JSON.parse(raw) as Partial<AgentSettings>) : null
+    return mergeSettingsWithEnv(DEFAULT_SETTINGS, envPatch, saved)
   } catch {
-    return DEFAULT_SETTINGS
+    return mergeSettingsWithEnv(DEFAULT_SETTINGS, envPatch, null)
   }
 }
 
@@ -108,7 +145,9 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [usageOpen, setUsageOpen] = useState(false)
   const [mcpOpen, setMcpOpen] = useState(false)
-  const [mcpServers, setMcpServers] = useState<McpServerConfig[]>(loadMcpServers)
+  const [mcpServers, setMcpServers] = useState<McpServerConfig[]>(() =>
+    loadMcpServers(import.meta.env.VITE_BROWSER_MCP_URL),
+  )
   const [saveFailed, setSaveFailed] = useState(false)
   const [prompt, setPrompt] = useState('')
   const [mode, setMode] = useState<AgentMode>('auto')
@@ -117,21 +156,68 @@ export default function App() {
     attachmentNotice: string
   }>({ attachments: [], attachmentNotice: '' })
   const [isDraggingFile, setIsDraggingFile] = useState(false)
+  const [unreadSessionIds, setUnreadSessionIds] = useState<Set<string>>(() => new Set())
+  const [bgToast, setBgToast] = useState<{
+    sessionId: string
+    title: string
+    status: 'completed' | 'error'
+  } | null>(null)
+  const [bgMenuOpen, setBgMenuOpen] = useState(false)
+  const [sharedPreview, setSharedPreview] = useState<SharedPreviewPayload | null>(null)
 
-  const abortRef = useRef<AbortController | null>(null)
+  useEffect(() => {
+    let cancelled = false
+    const checkHash = async () => {
+      try {
+        const decoded = await decodeSharedPreview(window.location.hash)
+        if (!cancelled) setSharedPreview(decoded)
+      } catch {
+        if (!cancelled) setSharedPreview(null)
+      }
+    }
+    void checkHash()
+    const onHash = () => void checkHash()
+    window.addEventListener('hashchange', onHash)
+    return () => {
+      cancelled = true
+      window.removeEventListener('hashchange', onHash)
+    }
+  }, [])
+
+  const runRegistryRef = useRef(new SessionRunRegistry())
+  const activeSessionIdRef = useRef<string | null>(activeSessionId)
+  const sessionsRef = useRef<TaskSession[]>(sessions)
+  const settingsRef = useRef<AgentSettings>(settings)
+  const syncChannelRef = useRef<ReturnType<typeof createWorkspaceSyncChannel> | null>(null)
+  const reattachedJobsRef = useRef<Set<string>>(new Set())
   const messagesEndRef = useRef<HTMLDivElement | null>(null)
   const splitContainerRef = useRef<HTMLDivElement | null>(null)
   const attachInputRef = useRef<HTMLInputElement | null>(null)
+  // Keep only the latest request per session in memory. Raw text stays out of history and backups.
+  const retryFiles = useRef(new Map<string, { messageId: string; files: AttachedFile[] }>())
   const attachmentGeneration = useRef(0)
+
+  activeSessionIdRef.current = activeSessionId
+  sessionsRef.current = sessions
+  settingsRef.current = settings
 
   const activeSession =
     sessions.find((s) => s.id === activeSessionId) ?? null
   const isRunning = activeSession?.status === 'running'
+  const runningSessions = sessions.filter((s) => s.status === 'running')
 
   // Sync theme to document root
   useEffect(() => {
     document.documentElement.setAttribute('data-app-theme', settings.theme)
   }, [settings.theme])
+
+  // Keep dev .env API key hydrated across HMR / reloads
+  useEffect(() => {
+    const envKey = import.meta.env.DEV ? (import.meta.env.VITE_LLM_API_KEY ?? '').trim() : ''
+    if (envKey && !settings.apiKey.trim()) {
+      setSettings((prev) => (prev.apiKey.trim() ? prev : { ...prev, apiKey: envKey }))
+    }
+  }, [settings.provider, settings.apiKey])
 
   useEffect(() => {
     let cancelled = false
@@ -170,6 +256,7 @@ export default function App() {
       try {
         if (db) {
           await writeStoredSessions(db, sessions)
+          syncChannelRef.current?.notifyUpdated()
           try {
             localStorage.removeItem(SESSIONS_STORAGE_KEY)
           } catch {
@@ -177,6 +264,7 @@ export default function App() {
           }
         } else {
           localStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify(sessions))
+          syncChannelRef.current?.notifyUpdated()
         }
         if (!superseded) setSaveFailed(false)
       } catch {
@@ -191,6 +279,75 @@ export default function App() {
     }
   }, [sessions, sessionStore])
 
+  // Protect active local background runs from accidental tab close & flush checkpoints on hide
+  useEffect(() => {
+    const flushNow = () => {
+      if (!sessionStore) return
+      const current = sessionsRef.current
+      if (sessionStore.db) {
+        void writeStoredSessions(sessionStore.db, current).catch(() => {})
+      } else {
+        try {
+          localStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify(current))
+        } catch {
+          // ignore
+        }
+      }
+    }
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      const hasLocalRunning = sessionsRef.current.some(
+        (s) => s.status === 'running' && !s.pendingRun?.remoteJobId,
+      )
+      if (hasLocalRunning) {
+        flushNow()
+        e.preventDefault()
+        e.returnValue = ''
+      }
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') flushNow()
+    }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    window.addEventListener('pagehide', flushNow)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload)
+      window.removeEventListener('pagehide', flushNow)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [sessionStore])
+
+  // Cross-tab synchronization via BroadcastChannel
+  useEffect(() => {
+    if (!sessionStore?.db) return
+    const db = sessionStore.db
+    const handle = createWorkspaceSyncChannel(() => {
+      if (runRegistryRef.current.size > 0) return
+      void readStoredSessions(db)
+        .then((stored) => {
+          if (stored !== undefined) setSessions(restoreSessions(stored))
+        })
+        .catch(() => {})
+    })
+    syncChannelRef.current = handle
+    return () => {
+      handle.close()
+      syncChannelRef.current = null
+    }
+  }, [sessionStore])
+
+  // Auto-reconnect to remote background worker jobs after browser reopen/reload
+  useEffect(() => {
+    if (!sessionStore) return
+    for (const session of sessions) {
+      const pr = session.pendingRun
+      if (session.status !== 'running' || !pr?.remoteJobId || !pr.workerUrl) continue
+      if (reattachedJobsRef.current.has(pr.remoteJobId)) continue
+      reattachedJobsRef.current.add(pr.remoteJobId)
+      void attachRemoteJob(session.id, pr.workerUrl, pr.remoteJobId, pr.assistantMsgId, session.title)
+    }
+  }, [sessionStore, sessions])
+
   useEffect(() => {
     try {
       localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify({ ...settings, apiKey: undefined }))
@@ -202,6 +359,53 @@ export default function App() {
   useEffect(() => {
     saveMcpServers(mcpServers)
   }, [mcpServers])
+
+  // Auto-discover enabled external MCP servers (such as default Browser Automation MCP) on startup
+  useEffect(() => {
+    let cancelled = false
+    const targets = mcpServers.filter((s) => s.kind === 'external' && s.enabled && s.url)
+    if (targets.length === 0) return
+    void Promise.all(
+      targets.map(async (server) => {
+        const res = await discoverExternalMcpServer(server.url!, server.headers, {
+          serverId: server.id,
+          signal: AbortSignal.timeout(3500),
+        })
+        return { id: server.id, res }
+      }),
+    ).then((results) => {
+      if (cancelled) return
+      const map = new Map(results.map((r) => [r.id, r.res]))
+      setMcpServers((prev) =>
+        prev.map((s) => {
+          const res = map.get(s.id)
+          if (!res) return s
+          return {
+            ...s,
+            status: res.ok ? 'connected' : 'disconnected',
+            lastError: res.ok
+              ? undefined
+              : s.id === 'browser-automation-mcp'
+                ? 'Start background browser MCP with "npm run mcp:browser", then click Refresh.'
+                : res.error,
+            lastLatencyMs: res.latencyMs,
+            protocolVersion: res.protocolVersion ?? s.protocolVersion,
+            serverInfo: res.serverInfo ?? s.serverInfo,
+            capabilities: res.capabilities ?? s.capabilities,
+            instructions: res.instructions ?? s.instructions,
+            tools: res.ok ? res.tools : s.tools,
+            resources: res.ok ? res.resources : s.resources,
+            prompts: res.ok ? res.prompts : s.prompts,
+          }
+        }),
+      )
+    })
+    return () => {
+      cancelled = true
+    }
+    // Run once on initial mount
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   // Auto-scroll chat
   useEffect(() => {
@@ -253,9 +457,176 @@ export default function App() {
     )
   }
 
-  const handleStop = () => {
-    abortRef.current?.abort()
-    abortRef.current = null
+  const notifyIfInBackground = (
+    sessionId: string,
+    title: string,
+    status: 'completed' | 'error',
+  ) => {
+    const isViewingOther = activeSessionIdRef.current !== sessionId
+    if (isViewingOther) {
+      setUnreadSessionIds((prev) => {
+        const next = new Set(prev)
+        next.add(sessionId)
+        return next
+      })
+      setBgToast({ sessionId, title, status })
+    }
+    if (settingsRef.current.backgroundNotifications && (document.hidden || isViewingOther)) {
+      notifyBackgroundTask(
+        status === 'completed' ? 'Background task completed' : 'Background task failed',
+        title,
+        () => handleSelectSession(sessionId),
+      )
+    }
+  }
+
+  const attachRemoteJob = async (
+    targetSessionId: string,
+    workerUrl: string,
+    jobId: string,
+    assistantMsgId: string,
+    sessionTitle: string,
+  ) => {
+    const controller = runRegistryRef.current.start(targetSessionId)
+    try {
+      const finalSnap = await pollRemoteJob(
+        workerUrl,
+        jobId,
+        {
+          onPlanUpdate: (plan) => {
+            updateSession(targetSessionId, (s) => ({
+              ...s,
+              updatedAt: Date.now(),
+              messages: s.messages.map((m) =>
+                m.id === assistantMsgId ? { ...m, plan } : m,
+              ),
+            }))
+          },
+          onStepUpdate: (steps) => {
+            updateSession(targetSessionId, (s) => ({
+              ...s,
+              updatedAt: Date.now(),
+              messages: s.messages.map((m) =>
+                m.id === assistantMsgId ? { ...m, steps } : m,
+              ),
+            }))
+          },
+          onArtifactUpdate: (artifact: Artifact) => {
+            if (activeSessionIdRef.current === targetSessionId) {
+              if (artifact.category === 'email') setWorkspaceTab('email')
+              if (artifact.category === 'image') setWorkspaceTab('preview')
+            }
+            updateSession(targetSessionId, (s) => {
+              const exists = s.artifacts.some((a) => a.id === artifact.id)
+              const artifacts = exists
+                ? s.artifacts.map((a) => (a.id === artifact.id ? artifact : a))
+                : [...s.artifacts, artifact]
+              return {
+                ...s,
+                updatedAt: Date.now(),
+                artifacts,
+                activeArtifactId: artifact.id,
+                messages: s.messages.map((m) =>
+                  m.id === assistantMsgId
+                    ? {
+                        ...m,
+                        artifactIds: m.artifactIds?.includes(artifact.id)
+                          ? m.artifactIds
+                          : [...(m.artifactIds ?? []), artifact.id],
+                      }
+                    : m,
+                ),
+              }
+            })
+          },
+          onSummaryUpdate: (content, streaming) => {
+            updateSession(targetSessionId, (s) => ({
+              ...s,
+              updatedAt: Date.now(),
+              messages: s.messages.map((m) =>
+                m.id === assistantMsgId
+                  ? { ...m, content, isStreaming: streaming }
+                  : m,
+              ),
+            }))
+          },
+        },
+        controller.signal,
+      )
+
+      const ok = finalSnap.status === 'completed'
+      const cancelled = finalSnap.status === 'cancelled'
+      updateSession(targetSessionId, (s) => ({
+        ...s,
+        status: ok ? 'completed' : cancelled ? 'idle' : 'error',
+        pendingRun: undefined,
+        updatedAt: Date.now(),
+        messages: s.messages.map((m) =>
+          m.id === assistantMsgId
+            ? {
+                ...m,
+                isStreaming: false,
+                content:
+                  !ok && !cancelled && finalSnap.error && !m.content
+                    ? `::: callout {type=warning title="Background Worker Error"}\n${finalSnap.error}\n:::`
+                    : m.content,
+              }
+            : m,
+        ),
+      }))
+      if (!cancelled) {
+        notifyIfInBackground(targetSessionId, sessionTitle, ok ? 'completed' : 'error')
+      }
+    } catch (err) {
+      const isAbort = err instanceof DOMException && err.name === 'AbortError'
+      if (isAbort) return
+      updateSession(targetSessionId, (s) => ({
+        ...s,
+        status: 'error',
+        pendingRun: undefined,
+        updatedAt: Date.now(),
+        messages: s.messages.map((m) =>
+          m.id === assistantMsgId
+            ? {
+                ...m,
+                isStreaming: false,
+                content: m.content
+                  ? `${m.content}\n\n::: callout {type=warning title="Background Worker Error"}\n${err instanceof Error ? err.message : 'Lost connection to worker'}\n:::`
+                  : `::: callout {type=warning title="Background Worker Error"}\n${err instanceof Error ? err.message : 'Lost connection to worker'}\n:::`,
+              }
+            : m,
+        ),
+      }))
+      notifyIfInBackground(targetSessionId, sessionTitle, 'error')
+    } finally {
+      runRegistryRef.current.finish(targetSessionId, controller)
+    }
+  }
+
+  const handleStop = (sessionId?: string) => {
+    const targetId = sessionId ?? activeSessionIdRef.current
+    if (!targetId) return
+    const targetSession = sessionsRef.current.find((s) => s.id === targetId)
+    if (targetSession?.pendingRun?.remoteJobId && targetSession.pendingRun.workerUrl) {
+      void cancelRemoteJob(targetSession.pendingRun.workerUrl, targetSession.pendingRun.remoteJobId)
+    }
+    const aborted = runRegistryRef.current.abort(targetId)
+    if (!aborted || targetSession?.pendingRun?.remoteJobId) {
+      updateSession(targetId, (s) => ({
+        ...s,
+        status: s.status === 'running' ? 'idle' : s.status,
+        pendingRun: undefined,
+        messages: s.messages.map((m) =>
+          m.isStreaming
+            ? {
+                ...m,
+                isStreaming: false,
+                content: m.content ? `${m.content}\n\n*Agent execution stopped by user.*` : '*Agent execution stopped by user.*',
+              }
+            : m,
+        ),
+      }))
+    }
   }
 
   const clearAttachments = () => {
@@ -377,6 +748,18 @@ export default function App() {
       isStreaming: true,
     }
 
+    const pendingRun = {
+      prompt: text,
+      mode: selectedMode,
+      assistantMsgId,
+      startedAt: now,
+      provider: settings.provider,
+    }
+    const sessionTitle =
+      sessionId && sessions.some((s) => s.id === sessionId)
+        ? sessions.find((s) => s.id === sessionId)?.title ?? text.slice(0, 64)
+        : text.slice(0, 64)
+
     if (!sessionId || !sessions.some((s) => s.id === sessionId)) {
       sessionId = `task-${now.toString(36)}`
       const newSession: TaskSession = {
@@ -389,6 +772,7 @@ export default function App() {
         messages: [userMsg, assistantMsg],
         artifacts: [],
         activeArtifactId: null,
+        pendingRun,
       }
       setSessions((prev) => [newSession, ...prev])
       setActiveSessionId(sessionId)
@@ -397,6 +781,7 @@ export default function App() {
         ...s,
         status: 'running',
         updatedAt: now,
+        pendingRun,
         messages: [...s.messages, userMsg, assistantMsg],
       }))
     }
@@ -404,10 +789,10 @@ export default function App() {
     setWorkspaceOpen(true)
     setWorkspaceTab(selectedMode === 'email' ? 'email' : 'preview')
 
-    abortRef.current?.abort()
-    const controller = new AbortController()
-    abortRef.current = controller
     const targetSessionId = sessionId
+    if (activeAttachments.some(file => !file.image)) {
+      retryFiles.current.set(targetSessionId, { messageId: userMsg.id, files: activeAttachments })
+    } else retryFiles.current.delete(targetSessionId)
     const usageContext = { sessionId: targetSessionId, messageId: assistantMsgId }
     const currentActiveArtifact = activeSession
       ? activeSession.artifacts.find((a) => a.id === activeSession.activeArtifactId) ??
@@ -415,6 +800,50 @@ export default function App() {
         null
       : null
     const priorHistory = activeSession ? activeSession.messages : []
+
+    // Optional Remote Background Worker path (survives complete browser close)
+    const workerUrl = settings.backgroundWorkerUrl?.trim()
+    if (workerUrl) {
+      try {
+        const { jobId } = await submitRemoteJob(workerUrl, {
+          sessionId: targetSessionId,
+          prompt: text,
+          mode: selectedMode,
+          settings,
+          currentArtifact: currentActiveArtifact?.category === 'image' ? null : currentActiveArtifact,
+          sessionArtifacts: activeSession?.artifacts.map(({ id, filename, title, category }) => ({ id, filename, title, category })),
+          history: priorHistory,
+          attachments: activeAttachments,
+          mcpServers,
+        })
+        reattachedJobsRef.current.add(jobId)
+        updateSession(targetSessionId, (s) => ({
+          ...s,
+          pendingRun: { ...pendingRun, remoteJobId: jobId, workerUrl },
+        }))
+        void attachRemoteJob(targetSessionId, workerUrl, jobId, assistantMsgId, sessionTitle)
+        return
+      } catch (err) {
+        updateSession(targetSessionId, (s) => ({
+          ...s,
+          status: 'error',
+          pendingRun: undefined,
+          updatedAt: Date.now(),
+          messages: s.messages.map((m) =>
+            m.id === assistantMsgId
+              ? {
+                  ...m,
+                  isStreaming: false,
+                  content: `::: callout {type=warning title="Background Worker Unavailable"}\n${err instanceof Error ? err.message : 'Unable to reach remote worker'}\n:::`,
+                }
+              : m,
+          ),
+        }))
+        return
+      }
+    }
+
+    const controller = runRegistryRef.current.start(targetSessionId)
 
     try {
       const completion = await runAgentTask(
@@ -441,8 +870,10 @@ export default function App() {
             }))
           },
           onArtifactUpdate: (artifact: Artifact) => {
-            if (artifact.category === 'email') setWorkspaceTab('email')
-            if (artifact.category === 'image') setWorkspaceTab('preview')
+            if (activeSessionIdRef.current === targetSessionId) {
+              if (artifact.category === 'email') setWorkspaceTab('email')
+              if (artifact.category === 'image') setWorkspaceTab('preview')
+            }
             updateSession(targetSessionId, (s) => {
               const exists = s.artifacts.some((a) => a.id === artifact.id)
               const artifacts = exists
@@ -481,10 +912,11 @@ export default function App() {
         controller.signal,
         {
           currentArtifact: currentActiveArtifact?.category === 'image' ? null : currentActiveArtifact,
+          sessionArtifacts: activeSession?.artifacts ?? [],
           history: priorHistory,
           attachments: activeAttachments,
           mcpServers,
-          sessions,
+          sessions: sessionsRef.current,
           usageContext,
         },
       )
@@ -493,11 +925,14 @@ export default function App() {
       updateSession(targetSessionId, (s) => ({
         ...s,
         status: 'completed',
+        pendingRun: undefined,
         updatedAt: Date.now(),
         messages: s.messages.map((m) =>
           m.id === assistantMsgId ? { ...m, isStreaming: false } : m,
         ),
       }))
+      notifyIfInBackground(targetSessionId, sessionTitle, 'completed')
+
       const workflow = getWorkflow(settings)
       if (completion && workflow?.enabled && workflow.suggestionsEnabled !== false) {
         const step: AgentStep = {
@@ -533,6 +968,7 @@ export default function App() {
       updateSession(targetSessionId, (s) => ({
         ...s,
         status: isAbort ? 'idle' : 'error',
+        pendingRun: undefined,
         updatedAt: Date.now(),
         messages: s.messages.map((m) =>
           m.id === assistantMsgId
@@ -547,13 +983,13 @@ export default function App() {
             : m,
         ),
       }))
+      if (!isAbort) notifyIfInBackground(targetSessionId, sessionTitle, 'error')
     } finally {
-      if (abortRef.current === controller) abortRef.current = null
+      runRegistryRef.current.finish(targetSessionId, controller)
     }
   }
 
   const handleNewTask = () => {
-    handleStop()
     clearAttachments()
     setActiveSessionId(null)
     setWorkspaceOpen(false)
@@ -564,12 +1000,19 @@ export default function App() {
 
   const handleSelectSession = (id: string) => {
     if (id !== activeSessionId) {
-      handleStop()
       setPrompt('')
       clearAttachments()
     }
     setActiveSessionId(id)
-    const found = sessions.find((s) => s.id === id)
+    setUnreadSessionIds((prev) => {
+      if (!prev.has(id)) return prev
+      const next = new Set(prev)
+      next.delete(id)
+      return next
+    })
+    setBgToast((prev) => (prev?.sessionId === id ? null : prev))
+    setBgMenuOpen(false)
+    const found = sessionsRef.current.find((s) => s.id === id)
     if (id !== activeSessionId && found) {
       const lastUserMessage = found.messages.slice().reverse().find(message => message.role === 'user')
       setMode(lastUserMessage?.mode ?? found.mode ?? 'auto')
@@ -587,9 +1030,16 @@ export default function App() {
   }
 
   const handleDeleteSession = (id: string) => {
+    handleStop(id)
+    retryFiles.current.delete(id)
     setSessions((prev) => prev.filter((s) => s.id !== id))
+    setUnreadSessionIds((prev) => {
+      if (!prev.has(id)) return prev
+      const next = new Set(prev)
+      next.delete(id)
+      return next
+    })
     if (activeSessionId === id) {
-      handleStop()
       clearAttachments()
       setActiveSessionId(null)
       setWorkspaceOpen(false)
@@ -608,10 +1058,11 @@ export default function App() {
     if (!activeSession) return
     const id = `art-${Date.now().toString(36)}`
     const category: Artifact['category'] = /email|mjml/i.test(filename) ? 'email' : 'report'
+    const uniqueName = ensureUniqueFilename(filename, activeSession.artifacts)
     const newArt: Artifact = {
       id,
       title,
-      filename,
+      filename: uniqueName,
       category,
       markdown,
       updatedAt: Date.now(),
@@ -622,6 +1073,70 @@ export default function App() {
       artifacts: [...s.artifacts, newArt],
       activeArtifactId: id,
     }))
+  }
+
+  const handleRenameArtifact = (artifactId: string, title: string, filename: string) => {
+    if (!activeSession) return
+    updateSession(activeSession.id, (s) => {
+      const uniqueName = ensureUniqueFilename(filename, s.artifacts, artifactId)
+      return {
+        ...s,
+        updatedAt: Date.now(),
+        artifacts: s.artifacts.map((a) =>
+          a.id === artifactId
+            ? {
+                ...a,
+                title: title.trim() || a.title,
+                filename: uniqueName,
+                updatedAt: Date.now(),
+              }
+            : a,
+        ),
+      }
+    })
+  }
+
+  const handleDuplicateArtifact = (artifactId: string) => {
+    if (!activeSession) return
+    const source = activeSession.artifacts.find((a) => a.id === artifactId)
+    if (!source) return
+    const id = `art-${Date.now().toString(36)}`
+    const dot = source.filename.lastIndexOf('.')
+    const copyBase =
+      dot > 0
+        ? `${source.filename.slice(0, dot)}-copy${source.filename.slice(dot)}`
+        : `${source.filename}-copy`
+    const uniqueName = ensureUniqueFilename(copyBase, activeSession.artifacts)
+    const copy: Artifact = {
+      ...source,
+      id,
+      title: `${source.title} (Copy)`,
+      filename: uniqueName,
+      updatedAt: Date.now(),
+    }
+    updateSession(activeSession.id, (s) => ({
+      ...s,
+      updatedAt: Date.now(),
+      artifacts: [...s.artifacts, copy],
+      activeArtifactId: id,
+    }))
+  }
+
+  const handleDeleteArtifact = (artifactId: string) => {
+    if (!activeSession) return
+    updateSession(activeSession.id, (s) => {
+      const remaining = s.artifacts.filter((a) => a.id !== artifactId)
+      const nextActive =
+        s.activeArtifactId === artifactId
+          ? remaining[remaining.length - 1]?.id ?? null
+          : s.activeArtifactId
+      return {
+        ...s,
+        updatedAt: Date.now(),
+        artifacts: remaining,
+        activeArtifactId: nextActive,
+      }
+    })
   }
 
   const handleExportBackup = () => {
@@ -649,21 +1164,68 @@ export default function App() {
   }
 
   const handleClearAllSessions = () => {
-    handleStop()
+    for (const s of sessionsRef.current) {
+      if (s.pendingRun?.remoteJobId && s.pendingRun.workerUrl) {
+        void cancelRemoteJob(s.pendingRun.workerUrl, s.pendingRun.remoteJobId)
+      }
+    }
+    runRegistryRef.current.abortAll()
+    retryFiles.current.clear()
     setSessions([])
+    setUnreadSessionIds(new Set())
+    setBgToast(null)
     clearAttachments()
     setActiveSessionId(null)
     setWorkspaceOpen(false)
+  }
+
+  const getRetryFiles = (session: TaskSession, message: ChatMessage) => {
+    const cached = retryFiles.current.get(session.id)
+    if (cached?.messageId === message.id) return cached.files
+    const missing = message.attachments?.filter(file => !file.image)
+    if (missing?.length) {
+      setAttachmentState(current => ({
+        ...current, attachmentNotice: `Original files unavailable. Reattach files and send again: ${missing.map(file => file.name).join(', ')}.`,
+      }))
+      if (!prompt && !attachments.length) {
+        setPrompt(message.content)
+        setMode(message.mode ?? session.mode)
+        setAttachmentState(current => ({ ...current, attachments: retryImages(message) }))
+      }
+      return null
+    }
+    return retryImages(message)
+  }
+
+  function retryImages(message: ChatMessage): AttachedFile[] {
+    return message.attachments?.flatMap(file => file.image ? [{
+      ...file, type: file.image.mimeType, content: '',
+    }] : []) ?? []
+  }
+
+  const handleResumeInterrupted = () => {
+    if (!activeSession?.pendingRun || isRunning) return
+    const { prompt: savedPrompt, mode: savedMode, provider: savedProvider } = activeSession.pendingRun
+    if (savedProvider !== 'builtin' && settings.provider !== 'builtin' && !settings.apiKey.trim()) {
+      setSettingsOpen(true)
+      return
+    }
+    const lastUser = [...activeSession.messages].reverse().find(m => m.role === 'user')
+    const files = lastUser ? getRetryFiles(activeSession, lastUser) : []
+    if (files) void handleSubmit(savedPrompt, savedMode, files)
+  }
+
+  const handleDismissInterrupted = () => {
+    if (!activeSession) return
+    updateSession(activeSession.id, (s) => ({ ...s, pendingRun: undefined }))
   }
 
   const handleRegenerateLast = () => {
     if (!activeSession || isRunning) return
     const lastUser = [...activeSession.messages].reverse().find((m) => m.role === 'user')
     if (!lastUser) return
-    const images = lastUser.attachments?.flatMap(file => file.image ? [{
-      ...file, type: file.image.mimeType, content: '',
-    }] : []) ?? []
-    handleSubmit(lastUser.content, lastUser.mode ?? activeSession.mode, images)
+    const files = getRetryFiles(activeSession, lastUser)
+    if (files) void handleSubmit(lastUser.content, lastUser.mode ?? activeSession.mode, files)
   }
 
   const handleAttachImage = (artifact: Artifact) => {
@@ -710,6 +1272,44 @@ export default function App() {
     }))
   }
 
+  const handleRestoreArtifactVersion = (
+    artifactId: string,
+    markdown: string,
+    versionLabel: string,
+  ) => {
+    if (!activeSession) return
+    const now = Date.now()
+    const restoreStep: AgentStep = {
+      id: `step-restore-${now.toString(36)}`,
+      kind: 'write',
+      title: `Restored ${versionLabel} as latest`,
+      detail: 'Restored from version history',
+      status: 'done',
+      startedAt: now,
+      finishedAt: now,
+      artifactId,
+      snapshotMarkdown: markdown,
+    }
+    updateSession(activeSession.id, (s) => {
+      const revIdx = [...s.messages].reverse().findIndex((m) => m.role === 'assistant')
+      const msgIdx = revIdx >= 0 ? s.messages.length - 1 - revIdx : -1
+      return {
+        ...s,
+        updatedAt: now,
+        activeArtifactId: artifactId,
+        artifacts: s.artifacts.map((a) =>
+          a.id === artifactId ? { ...a, markdown, updatedAt: now } : a,
+        ),
+        messages:
+          msgIdx >= 0
+            ? s.messages.map((m, i) =>
+                i === msgIdx ? { ...m, steps: [...(m.steps ?? []), restoreStep] } : m,
+              )
+            : s.messages,
+      }
+    })
+  }
+
   const allSessionSteps: AgentStep[] =
     activeSession?.messages.flatMap((m) => m.steps ?? []) ?? []
   const activeMcpToolCount = getActiveMcpTools(mcpServers).length
@@ -733,6 +1333,67 @@ export default function App() {
     onRemove: removeAttachment,
     onSubmit: () => { void handleSubmit() },
     onStop: handleStop,
+  }
+
+  if (sharedPreview) {
+    const clearShareHash = () => {
+      setSharedPreview(null)
+      if (window.location.hash.startsWith('#share=')) {
+        window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`)
+      }
+    }
+    return (
+      <SharedPreviewPage
+        payload={sharedPreview}
+        onBackToWorkspace={clearShareHash}
+        onImportToWorkspace={(payload) => {
+          const now = Date.now()
+          const sessionId = `task-${now.toString(36)}`
+          const artId = `art-${now.toString(36)}`
+          const importedArt: Artifact = {
+            id: artId,
+            title: payload.title,
+            filename: payload.filename,
+            category: payload.category,
+            markdown: payload.markdown,
+            updatedAt: now,
+          }
+          const newSession: TaskSession = {
+            id: sessionId,
+            title: payload.title,
+            mode:
+              payload.category === 'dashboard'
+                ? 'dashboard'
+                : payload.category === 'presentation'
+                  ? 'presentation'
+                  : payload.category === 'email'
+                    ? 'email'
+                    : payload.category === 'demo'
+                      ? 'demo'
+                      : 'auto',
+            status: 'completed',
+            createdAt: now,
+            updatedAt: now,
+            messages: [
+              {
+                id: `msg-a-${now}`,
+                role: 'assistant',
+                content: `Imported shared preview **${payload.filename}**${payload.versionLabel ? ` (${payload.versionLabel})` : ''}. Edit in **Source** or ask the agent to refine it.`,
+                createdAt: now,
+                artifactIds: [artId],
+              },
+            ],
+            artifacts: [importedArt],
+            activeArtifactId: artId,
+          }
+          setSessions((prev) => [newSession, ...prev])
+          setActiveSessionId(sessionId)
+          setWorkspaceTab(payload.category === 'email' ? 'email' : 'preview')
+          setWorkspaceOpen(true)
+          clearShareHash()
+        }}
+      />
+    )
   }
 
   if (!sessionStore) return <div role="status" className="p-5 text-sm">Loading workspace…</div>
@@ -763,11 +1424,13 @@ export default function App() {
         <Sidebar
           sessions={sessions}
           activeSessionId={activeSessionId}
+          unreadSessionIds={unreadSessionIds}
           settings={settings}
           isOpen={sidebarOpen}
           onClose={() => setSidebarOpen(false)}
           onNewTask={handleNewTask}
           onSelectSession={handleSelectSession}
+          onStopSession={(id) => handleStop(id)}
           onDeleteSession={handleDeleteSession}
           onRenameSession={handleRenameSession}
           onTogglePinSession={handleTogglePinSession}
@@ -847,6 +1510,76 @@ export default function App() {
               </div>
 
               <div className="flex shrink-0 items-center gap-1.5">
+                {runningSessions.length > 0 && (
+                  <div className="relative">
+                    <button
+                      type="button"
+                      onClick={() => setBgMenuOpen((v) => !v)}
+                      title="Active background tasks"
+                      className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors hover:border-[var(--accent)]"
+                      style={{
+                        backgroundColor: 'var(--accent-soft)',
+                        borderColor: 'var(--accent)',
+                        color: 'var(--accent-ink)',
+                      }}
+                    >
+                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                      <span>{runningSessions.length} running</span>
+                    </button>
+
+                    {bgMenuOpen && (
+                      <div
+                        className="absolute right-0 z-40 mt-1.5 w-64 rounded-xl border p-2 shadow-lg"
+                        style={{
+                          backgroundColor: 'var(--bg-surface)',
+                          borderColor: 'var(--border-hairline)',
+                        }}
+                      >
+                        <div
+                          className="mb-1.5 flex items-center justify-between px-1.5 text-[10px] font-semibold tracking-wider uppercase"
+                          style={{ color: 'var(--text-muted)' }}
+                        >
+                          <span>Background Tasks</span>
+                          <button
+                            type="button"
+                            onClick={() => setBgMenuOpen(false)}
+                            className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </div>
+                        <div className="space-y-1">
+                          {runningSessions.map((rs) => (
+                            <div
+                              key={rs.id}
+                              className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs hover:bg-[var(--bg-hover)]"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => handleSelectSession(rs.id)}
+                                className="min-w-0 flex-1 text-left"
+                              >
+                                <div className="truncate font-medium">{rs.title}</div>
+                                <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                                  {rs.pendingRun?.remoteJobId ? 'Remote worker' : 'Browser background'}
+                                </div>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleStop(rs.id)}
+                                title="Stop task"
+                                className="rounded p-1 text-red-500 hover:bg-red-500/10"
+                              >
+                                <Square className="h-3 w-3 fill-current" />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <button
                   type="button"
                   onClick={() => setMcpOpen(true)}
@@ -1189,7 +1922,46 @@ export default function App() {
                   className="shrink-0 border-t px-4 py-3 sm:px-6"
                   style={{ borderColor: 'var(--border-hairline)' }}
                 >
-                  <div className="mx-auto max-w-2xl">
+                  <div className="mx-auto max-w-2xl space-y-2">
+                    {!isRunning && activeSession.pendingRun?.interruptedAt && (
+                      <div
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs"
+                        style={{
+                          backgroundColor: 'var(--bg-subtle)',
+                          borderColor: 'var(--border-hairline)',
+                        }}
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <AlertCircle className="h-4 w-4 shrink-0 text-amber-500" />
+                          <span className="truncate" style={{ color: 'var(--text-secondary)' }}>
+                            Interrupted before completion:{' '}
+                            <strong style={{ color: 'var(--text-primary)' }}>
+                              {activeSession.pendingRun.prompt.slice(0, 60)}
+                            </strong>
+                          </span>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={handleResumeInterrupted}
+                            className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold text-white"
+                            style={{ backgroundColor: 'var(--accent)' }}
+                          >
+                            <Play className="h-3 w-3" />
+                            <span>Resume</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleDismissInterrupted}
+                            className="rounded-lg p-1 hover:bg-[var(--bg-hover)]"
+                            style={{ color: 'var(--text-muted)' }}
+                            title="Dismiss"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    )}
                     <TaskComposer {...composerProps} followUp running={isRunning} />
                   </div>
                 </div>
@@ -1219,12 +1991,12 @@ export default function App() {
           <div
             className={
               workspaceMaximized
-                ? 'workspace-container h-full w-full'
-                : 'workspace-container fixed inset-0 z-40 h-full w-full md:static md:z-auto md:shrink-0'
+                ? 'workspace-container h-full min-w-0 w-full'
+                : 'workspace-container fixed inset-0 z-40 h-full w-full md:static md:z-auto md:min-w-0 md:w-auto md:shrink-0'
             }
             style={
               !workspaceMaximized
-                ? { width: undefined, flexBasis: `${workspaceWidthPct}%` }
+                ? { flexBasis: `${workspaceWidthPct}%`, maxWidth: `${workspaceWidthPct}%` }
                 : undefined
             }
           >
@@ -1239,15 +2011,37 @@ export default function App() {
               tab={workspaceTab}
               isMaximized={workspaceMaximized}
               onChangeTab={setWorkspaceTab}
-              onSelectArtifact={(id) =>
+              onSelectArtifact={(id) => {
                 updateSession(activeSession.id, (s) => ({
                   ...s,
                   activeArtifactId: id,
                 }))
-              }
+                const chosen = activeSession.artifacts.find((a) => a.id === id)
+                if (chosen) {
+                  const syncedMode: AgentMode =
+                    chosen.category === 'dashboard'
+                      ? 'dashboard'
+                      : chosen.category === 'presentation'
+                        ? 'presentation'
+                        : chosen.category === 'email'
+                          ? 'email'
+                          : chosen.category === 'demo'
+                            ? 'demo'
+                            : chosen.category === 'architecture'
+                              ? 'research'
+                              : chosen.category === 'image'
+                                ? 'image'
+                                : 'auto'
+                  setMode(syncedMode)
+                }
+              }}
               onUpdateArtifactMarkdown={handleUpdateArtifactMarkdown}
+              onRestoreArtifactVersion={handleRestoreArtifactVersion}
               onAttachImage={handleAttachImage}
               onCreateArtifact={handleCreateArtifact}
+              onRenameArtifact={handleRenameArtifact}
+              onDuplicateArtifact={handleDuplicateArtifact}
+              onDeleteArtifact={handleDeleteArtifact}
               onToggleMaximize={() => setWorkspaceMaximized((v) => !v)}
               onClose={() => {
                 setWorkspaceMaximized(false)
@@ -1271,6 +2065,46 @@ export default function App() {
         onClearAllSessions={handleClearAllSessions}
       />}
 
+      {/* Floating Background Task Toast */}
+      {bgToast && (
+        <div
+          role="status"
+          className="no-print fixed right-4 bottom-4 z-50 flex max-w-sm items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs shadow-lg"
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: bgToast.status === 'completed' ? 'var(--accent)' : 'rgba(239,68,68,0.45)',
+          }}
+        >
+          <span
+            className="h-2 w-2 shrink-0 rounded-full"
+            style={{
+              backgroundColor: bgToast.status === 'completed' ? 'var(--accent)' : '#ef4444',
+            }}
+          />
+          <button
+            type="button"
+            onClick={() => handleSelectSession(bgToast.sessionId)}
+            className="min-w-0 flex-1 text-left"
+          >
+            <div className="font-semibold">
+              {bgToast.status === 'completed' ? 'Background task ready' : 'Background task failed'}
+            </div>
+            <div className="truncate text-[11px]" style={{ color: 'var(--text-muted)' }}>
+              {bgToast.title} · Click to view
+            </div>
+          </button>
+          <button
+            type="button"
+            aria-label="Dismiss notification"
+            onClick={() => setBgToast(null)}
+            className="rounded p-1 hover:bg-[var(--bg-hover)]"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* MCP Hub Modal */}
       <McpModal
         open={mcpOpen}
@@ -1280,6 +2114,10 @@ export default function App() {
         theme={settings.theme}
         onClose={() => setMcpOpen(false)}
         onChangeServers={setMcpServers}
+        onInsertPrompt={(text) => {
+          setPrompt(text)
+          setMcpOpen(false)
+        }}
       />
     </div>
   )

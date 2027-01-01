@@ -14,10 +14,18 @@ import {
   Upload,
   Trash2,
   Database,
+  Activity,
+  Bell,
+  Server,
 } from 'lucide-react'
 import type { AgentSettings, LlmProvider, LlmWorkflowSettings, MdeTheme } from '../types'
 import { testLlmConnection } from '../lib/llmClient'
 import { getWorkflow } from '../lib/llmWorkflow'
+import {
+  checkWorkerHealth,
+  getNotificationPermission,
+  requestNotificationPermission,
+} from '../lib/backgroundRunner'
 import {
   customEndpoints, defaultImageModels, defaultModels, getImageModel, getLlmModel, listLlmModels, switchLlmProvider,
 } from '../lib/llmSettings'
@@ -82,6 +90,9 @@ export function SettingsModal({
   const [models, setModels] = useState<string[] | null>(null)
   const [imageModels, setImageModels] = useState<string[] | null>(null)
   const [result, setResult] = useState<{ ok: boolean; message: string } | null>(null)
+  const [workerTesting, setWorkerTesting] = useState(false)
+  const [workerResult, setWorkerResult] = useState<{ ok: boolean; message: string } | null>(null)
+  const [notifPerm, setNotifPerm] = useState(getNotificationPermission)
   const [confirmClear, setConfirmClear] = useState(false)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const requestRef = useRef<AbortController | null>(null)
@@ -459,6 +470,97 @@ export function SettingsModal({
                 className="h-4 w-4 accent-[var(--accent)]"
               />
             </label>
+          </div>
+
+          {/* Background Execution & Notifications */}
+          <div className="space-y-2.5">
+            <label className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+              <Server className="h-3.5 w-3.5" />
+              Background Execution &amp; Notifications
+            </label>
+
+            <label className="flex cursor-pointer items-center justify-between rounded-xl border px-3.5 py-2.5 text-xs" style={{ borderColor: 'var(--border-hairline)' }}>
+              <div className="pr-3">
+                <div className="flex items-center gap-1.5 font-medium">
+                  <Bell className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
+                  <span>Desktop notifications for background tasks</span>
+                </div>
+                <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  Notify when a task finishes while you are in another chat or tab
+                  {notifPerm === 'denied' ? ' (blocked in browser settings)' : ''}
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={Boolean(settings.backgroundNotifications)}
+                disabled={notifPerm === 'unsupported' || notifPerm === 'denied'}
+                onChange={async (e) => {
+                  const enabled = e.target.checked
+                  if (enabled && notifPerm === 'default') {
+                    const perm = await requestNotificationPermission()
+                    setNotifPerm(perm)
+                    if (perm !== 'granted') return
+                  }
+                  onChange({ ...settings, backgroundNotifications: enabled })
+                }}
+                className="h-4 w-4 accent-[var(--accent)]"
+              />
+            </label>
+
+            <div className="space-y-2 rounded-xl border p-3.5 text-xs" style={{ borderColor: 'var(--border-hairline)', backgroundColor: 'var(--bg-subtle)' }}>
+              <div className="font-medium">Remote Background Worker URL (Optional · Survives Browser Close)</div>
+              <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                Switching chats already runs tasks concurrently in the background. To keep jobs running even after{' '}
+                <strong>completely closing the browser</strong>, start the optional worker with{' '}
+                <code>npm run worker</code> and enter its URL below (e.g. <code>http://localhost:8787</code>).
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="url"
+                  value={settings.backgroundWorkerUrl ?? ''}
+                  onChange={(e) => {
+                    onChange({ ...settings, backgroundWorkerUrl: e.target.value })
+                    setWorkerResult(null)
+                  }}
+                  placeholder="http://localhost:8787 (leave empty for browser-only)"
+                  className="min-w-[200px] flex-1 rounded-lg border px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[var(--accent)]"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: 'var(--border-hairline)',
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={workerTesting || !(settings.backgroundWorkerUrl ?? '').trim()}
+                  onClick={async () => {
+                    setWorkerTesting(true)
+                    setWorkerResult(null)
+                    const res = await checkWorkerHealth(settings.backgroundWorkerUrl ?? '')
+                    setWorkerResult({
+                      ok: res.ok,
+                      message: res.ok
+                        ? `Worker online (v${res.version ?? '1.0'}, ${res.activeJobs ?? 0} active job(s))`
+                        : res.error ?? 'Worker unreachable',
+                    })
+                    setWorkerTesting(false)
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium hover:border-[var(--accent)] disabled:opacity-40"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: 'var(--border-hairline)',
+                  }}
+                >
+                  {workerTesting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Activity className="h-3.5 w-3.5" />}
+                  <span>Test Worker</span>
+                </button>
+              </div>
+              {workerResult && (
+                <div className={`flex items-center gap-1.5 text-[11px] ${workerResult.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}`}>
+                  {workerResult.ok ? <CheckCircle2 className="h-3.5 w-3.5 shrink-0" /> : <AlertCircle className="h-3.5 w-3.5 shrink-0" />}
+                  <span>{workerResult.message}</span>
+                </div>
+              )}
+            </div>
           </div>
 
           {/* Workspace Data Backup & Restore */}

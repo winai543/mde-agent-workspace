@@ -14,6 +14,7 @@ import {
   Terminal,
 } from 'lucide-react'
 import type { AgentPlanItem, AgentStep, ToolKind } from '../types'
+import { CodePreview } from './SyntaxCode'
 
 interface AgentTimelineProps {
   plan?: AgentPlanItem[]
@@ -215,15 +216,8 @@ export function AgentTimeline({
                           </span>
                         )}
                         {step.command && !step.mcpServer && (
-                          <code
-                            className="hidden truncate rounded px-1.5 py-0.5 text-[10px] sm:inline-block"
-                            style={{
-                              backgroundColor: 'var(--bg-surface)',
-                              color: 'var(--text-muted)',
-                            }}
-                          >
-                            {step.command}
-                          </code>
+                          <CodePreview inline value={step.command} language="bash"
+                            className="hidden truncate rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] sm:inline-block" />
                         )}
                       </div>
                       <div
