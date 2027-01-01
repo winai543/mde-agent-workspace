@@ -39,6 +39,8 @@ import { SharedPreviewPage } from './components/SharedPreviewPage'
 import {
   SessionRunRegistry,
   cancelRemoteJob,
+  normalizeWorkerUrl,
+  WorkerAuthorizationError,
   createWorkspaceSyncChannel,
   notifyBackgroundTask,
   pollRemoteJob,
@@ -116,7 +118,7 @@ function loadSettings(): AgentSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY)
     const saved = raw ? (JSON.parse(raw) as Partial<AgentSettings>) : null
-    return mergeSettingsWithEnv(DEFAULT_SETTINGS, envPatch, saved)
+    return mergeSettingsWithEnv(DEFAULT_SETTINGS, envPatch, saved ? { ...saved, backgroundWorkerToken: undefined } : saved)
   } catch {
     return mergeSettingsWithEnv(DEFAULT_SETTINGS, envPatch, null)
   }
@@ -160,7 +162,7 @@ export default function App() {
   const [bgToast, setBgToast] = useState<{
     sessionId: string
     title: string
-    status: 'completed' | 'error'
+    status: 'completed' | 'completed-with-warnings' | 'error'
   } | null>(null)
   const [bgMenuOpen, setBgMenuOpen] = useState(false)
   const [sharedPreview, setSharedPreview] = useState<SharedPreviewPayload | null>(null)
@@ -350,7 +352,7 @@ export default function App() {
 
   useEffect(() => {
     try {
-      localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify({ ...settings, apiKey: undefined }))
+      localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify({ ...settings, apiKey: undefined, backgroundWorkerToken: undefined }))
     } catch {
       // ignore quota errors
     }
@@ -460,7 +462,7 @@ export default function App() {
   const notifyIfInBackground = (
     sessionId: string,
     title: string,
-    status: 'completed' | 'error',
+    status: 'completed' | 'completed-with-warnings' | 'error',
   ) => {
     const isViewingOther = activeSessionIdRef.current !== sessionId
     if (isViewingOther) {
@@ -473,11 +475,17 @@ export default function App() {
     }
     if (settingsRef.current.backgroundNotifications && (document.hidden || isViewingOther)) {
       notifyBackgroundTask(
-        status === 'completed' ? 'Background task completed' : 'Background task failed',
+        status === 'completed' ? 'Background task completed' : status === 'completed-with-warnings' ? 'Background task completed with warnings' : 'Background task failed',
         title,
         () => handleSelectSession(sessionId),
       )
     }
+  }
+
+  const workerTokenFor = (url: string) => {
+    const current = settingsRef.current
+    return normalizeWorkerUrl(current.backgroundWorkerUrl ?? '') === normalizeWorkerUrl(url)
+      ? current.backgroundWorkerToken : undefined
   }
 
   const attachRemoteJob = async (
@@ -552,13 +560,16 @@ export default function App() {
           },
         },
         controller.signal,
+        700,
+        workerTokenFor(workerUrl),
       )
 
-      const ok = finalSnap.status === 'completed'
+      const completionStatus = finalSnap.status === 'completed-with-warnings' ? 'completed-with-warnings' : 'completed'
+      const ok = finalSnap.status === completionStatus
       const cancelled = finalSnap.status === 'cancelled'
       updateSession(targetSessionId, (s) => ({
         ...s,
-        status: ok ? 'completed' : cancelled ? 'idle' : 'error',
+        status: ok ? completionStatus : cancelled ? 'idle' : 'error',
         pendingRun: undefined,
         updatedAt: Date.now(),
         messages: s.messages.map((m) =>
@@ -575,7 +586,7 @@ export default function App() {
         ),
       }))
       if (!cancelled) {
-        notifyIfInBackground(targetSessionId, sessionTitle, ok ? 'completed' : 'error')
+        notifyIfInBackground(targetSessionId, sessionTitle, ok ? completionStatus : 'error')
       }
     } catch (err) {
       const isAbort = err instanceof DOMException && err.name === 'AbortError'
@@ -583,7 +594,8 @@ export default function App() {
       updateSession(targetSessionId, (s) => ({
         ...s,
         status: 'error',
-        pendingRun: undefined,
+        pendingRun: err instanceof WorkerAuthorizationError && s.pendingRun
+          ? { ...s.pendingRun, interruptedAt: Date.now() } : undefined,
         updatedAt: Date.now(),
         messages: s.messages.map((m) =>
           m.id === assistantMsgId
@@ -608,7 +620,7 @@ export default function App() {
     if (!targetId) return
     const targetSession = sessionsRef.current.find((s) => s.id === targetId)
     if (targetSession?.pendingRun?.remoteJobId && targetSession.pendingRun.workerUrl) {
-      void cancelRemoteJob(targetSession.pendingRun.workerUrl, targetSession.pendingRun.remoteJobId)
+      void cancelRemoteJob(targetSession.pendingRun.workerUrl, targetSession.pendingRun.remoteJobId, workerTokenFor(targetSession.pendingRun.workerUrl))
     }
     const aborted = runRegistryRef.current.abort(targetId)
     if (!aborted || targetSession?.pendingRun?.remoteJobId) {
@@ -809,13 +821,13 @@ export default function App() {
           sessionId: targetSessionId,
           prompt: text,
           mode: selectedMode,
-          settings,
+          settings: { ...settings, backgroundWorkerToken: undefined },
           currentArtifact: currentActiveArtifact?.category === 'image' ? null : currentActiveArtifact,
           sessionArtifacts: activeSession?.artifacts.map(({ id, filename, title, category }) => ({ id, filename, title, category })),
           history: priorHistory,
           attachments: activeAttachments,
           mcpServers,
-        })
+        }, undefined, workerTokenFor(workerUrl))
         reattachedJobsRef.current.add(jobId)
         updateSession(targetSessionId, (s) => ({
           ...s,
@@ -922,16 +934,17 @@ export default function App() {
       )
       controller.signal.throwIfAborted()
 
+      const completionStatus = completion?.warnings?.length ? 'completed-with-warnings' : 'completed'
       updateSession(targetSessionId, (s) => ({
         ...s,
-        status: 'completed',
+        status: completionStatus,
         pendingRun: undefined,
         updatedAt: Date.now(),
         messages: s.messages.map((m) =>
           m.id === assistantMsgId ? { ...m, isStreaming: false } : m,
         ),
       }))
-      notifyIfInBackground(targetSessionId, sessionTitle, 'completed')
+      notifyIfInBackground(targetSessionId, sessionTitle, completionStatus)
 
       const workflow = getWorkflow(settings)
       if (completion && workflow?.enabled && workflow.suggestionsEnabled !== false) {
@@ -1166,7 +1179,7 @@ export default function App() {
   const handleClearAllSessions = () => {
     for (const s of sessionsRef.current) {
       if (s.pendingRun?.remoteJobId && s.pendingRun.workerUrl) {
-        void cancelRemoteJob(s.pendingRun.workerUrl, s.pendingRun.remoteJobId)
+        void cancelRemoteJob(s.pendingRun.workerUrl, s.pendingRun.remoteJobId, workerTokenFor(s.pendingRun.workerUrl))
       }
     }
     runRegistryRef.current.abortAll()
@@ -1205,7 +1218,17 @@ export default function App() {
 
   const handleResumeInterrupted = () => {
     if (!activeSession?.pendingRun || isRunning) return
-    const { prompt: savedPrompt, mode: savedMode, provider: savedProvider } = activeSession.pendingRun
+    const pending = activeSession.pendingRun
+    if (pending.remoteJobId && pending.workerUrl) {
+      if (!workerTokenFor(pending.workerUrl)) {
+        setSettingsOpen(true)
+        return
+      }
+      updateSession(activeSession.id, session => ({ ...session, status: 'running' }))
+      void attachRemoteJob(activeSession.id, pending.workerUrl, pending.remoteJobId, pending.assistantMsgId, activeSession.title)
+      return
+    }
+    const { prompt: savedPrompt, mode: savedMode, provider: savedProvider } = pending
     if (savedProvider !== 'builtin' && settings.provider !== 'builtin' && !settings.apiKey.trim()) {
       setSettingsOpen(true)
       return
@@ -1934,7 +1957,7 @@ export default function App() {
                         <div className="flex min-w-0 items-center gap-2">
                           <AlertCircle className="h-4 w-4 shrink-0 text-amber-500" />
                           <span className="truncate" style={{ color: 'var(--text-secondary)' }}>
-                            Interrupted before completion:{' '}
+                            {activeSession.pendingRun.remoteJobId ? 'Reconnect to the background worker' : 'Interrupted before completion'}{' '}
                             <strong style={{ color: 'var(--text-primary)' }}>
                               {activeSession.pendingRun.prompt.slice(0, 60)}
                             </strong>
@@ -2072,13 +2095,13 @@ export default function App() {
           className="no-print fixed right-4 bottom-4 z-50 flex max-w-sm items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs shadow-lg"
           style={{
             backgroundColor: 'var(--bg-surface)',
-            borderColor: bgToast.status === 'completed' ? 'var(--accent)' : 'rgba(239,68,68,0.45)',
+            borderColor: bgToast.status === 'completed' ? 'var(--accent)' : bgToast.status === 'completed-with-warnings' ? '#f59e0b' : 'rgba(239,68,68,0.45)',
           }}
         >
           <span
             className="h-2 w-2 shrink-0 rounded-full"
             style={{
-              backgroundColor: bgToast.status === 'completed' ? 'var(--accent)' : '#ef4444',
+              backgroundColor: bgToast.status === 'completed' ? 'var(--accent)' : bgToast.status === 'completed-with-warnings' ? '#f59e0b' : '#ef4444',
             }}
           />
           <button
@@ -2087,7 +2110,7 @@ export default function App() {
             className="min-w-0 flex-1 text-left"
           >
             <div className="font-semibold">
-              {bgToast.status === 'completed' ? 'Background task ready' : 'Background task failed'}
+              {bgToast.status === 'completed' ? 'Background task ready' : bgToast.status === 'completed-with-warnings' ? 'Background task completed with warnings' : 'Background task failed'}
             </div>
             <div className="truncate text-[11px]" style={{ color: 'var(--text-muted)' }}>
               {bgToast.title} · Click to view

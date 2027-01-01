@@ -10,6 +10,7 @@ import {
   PanelLeftClose,
   FileCode2,
   CheckCircle2,
+  AlertCircle,
   Loader2,
   MessageSquare,
   Pin,
@@ -243,6 +244,8 @@ export function Sidebar({
                               className="h-3.5 w-3.5 animate-spin"
                               style={{ color: 'var(--accent)' }}
                             />
+                          ) : session.status === 'completed-with-warnings' ? (
+                            <AlertCircle className="h-3.5 w-3.5 text-amber-500" aria-label="Completed with warnings" />
                           ) : session.pinned ? (
                             <Pin
                               className="h-3.5 w-3.5 fill-current"

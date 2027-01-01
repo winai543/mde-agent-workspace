@@ -10,7 +10,9 @@
  */
 
 import http from 'node:http'
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { serviceAccess } from './service-access.mjs'
+import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { register } from 'node:module'
 import path from 'node:path'
 
@@ -34,7 +36,15 @@ const { runAgentTask } = await import('../src/lib/agentEngine.ts')
 
 const PORT = Number(process.env.MDE_WORKER_PORT || 8787)
 const HOST = process.env.MDE_WORKER_HOST || '127.0.0.1'
-const JOBS_DIR = path.resolve(process.cwd(), '.worker-jobs')
+const JOBS_DIR = path.resolve(process.env.MDE_WORKER_JOBS_DIR || '.worker-jobs')
+
+const authorize = serviceAccess({
+  host: HOST, tokensVar: 'MDE_WORKER_TOKENS', originsVar: 'MDE_WORKER_ORIGINS',
+  headers: {
+    'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+  },
+})
 
 const jobs = new Map()
 const controllers = new Map()
@@ -73,11 +83,17 @@ const writes = new Map()
 async function persistJob(job) {
   jobs.set(job.jobId, job)
   const next = (writes.get(job.jobId) ?? Promise.resolve())
-    .then(() => writeFile(jobFile(job.jobId), JSON.stringify(job), 'utf8'))
-    .catch(err => console.error(`[worker] failed to persist ${job.jobId}:`, err))
+    .catch(() => {})
+    .then(async () => {
+      const destination = jobFile(job.jobId)
+      const temporary = destination + '.tmp'
+      await writeFile(temporary, JSON.stringify(job), { encoding: 'utf8', mode: 0o600 })
+      await rename(temporary, destination)
+    })
   writes.set(job.jobId, next)
-  await next
-  if (writes.get(job.jobId) === next) writes.delete(job.jobId)
+  try { await next } finally {
+    if (writes.get(job.jobId) === next) writes.delete(job.jobId)
+  }
 }
 
 async function loadJob(jobId) {
@@ -95,7 +111,6 @@ async function loadJob(jobId) {
 function sendJson(res, status, data) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization',
   })
@@ -114,23 +129,15 @@ async function readJsonBody(req) {
 }
 
 const server = http.createServer(async (req, res) => {
-  if (req.method === 'OPTIONS') {
-    res.writeHead(204, {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-    })
-    res.end()
-    return
-  }
-
-  const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`)
+  const owner = authorize(req, res)
+  if (!owner) return
+  const url = new URL(req.url || '/', 'http://localhost')
 
   if (req.method === 'GET' && url.pathname === '/health') {
     sendJson(res, 200, {
       ok: true,
       version: '1.0.0',
-      activeJobs: controllers.size,
+      activeJobs: [...controllers.keys()].filter(id => jobs.get(id)?.owner === owner).length,
     })
     return
   }
@@ -138,9 +145,10 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && url.pathname === '/jobs') {
     try {
       const body = await readJsonBody(req)
-      const jobId = `job-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
+      const jobId = `job-${randomUUID()}`
       const job = {
         jobId,
+        owner,
         sessionId: body.sessionId,
         status: 'running',
         plan: [],
@@ -152,6 +160,9 @@ const server = http.createServer(async (req, res) => {
       }
       await persistJob(job)
 
+      const checkpoint = () => {
+        void persistJob(job).catch(error => console.error(`[worker] Could not save ${jobId}:`, error.message))
+      }
       const controller = new AbortController()
       controllers.set(jobId, controller)
 
@@ -172,12 +183,10 @@ const server = http.createServer(async (req, res) => {
             ...incomingSettings,
             apiKey:
               incomingSettings.apiKey ||
-              process.env.VITE_LLM_API_KEY ||
-              process.env.OPENAI_API_KEY ||
-              process.env.GEMINI_API_KEY ||
+              (owner === 'local' ? process.env.VITE_LLM_API_KEY || process.env.OPENAI_API_KEY || process.env.GEMINI_API_KEY : '') ||
               '',
           }
-          await runAgentTask(
+          const completion = await runAgentTask(
             String(body.prompt || ''),
             body.mode || 'auto',
             resolvedSettings,
@@ -185,24 +194,24 @@ const server = http.createServer(async (req, res) => {
               onPlanUpdate: (plan) => {
                 job.plan = plan
                 job.updatedAt = Date.now()
-                void persistJob(job)
+                checkpoint()
               },
               onStepUpdate: (steps) => {
                 job.steps = steps
                 job.updatedAt = Date.now()
-                void persistJob(job)
+                checkpoint()
               },
               onArtifactUpdate: (artifact) => {
                 job.artifacts = job.artifacts.filter(item => item.id !== artifact.id)
                 job.artifacts.push(artifact)
                 job.artifact = artifact
                 job.updatedAt = Date.now()
-                void persistJob(job)
+                checkpoint()
               },
               onSummaryUpdate: (content) => {
                 job.summary = content
                 job.updatedAt = Date.now()
-                void persistJob(job)
+                checkpoint()
               },
             },
             controller.signal,
@@ -215,7 +224,7 @@ const server = http.createServer(async (req, res) => {
             },
           )
           if (!controller.signal.aborted) {
-            job.status = 'completed'
+            job.status = completion?.warnings?.length ? 'completed-with-warnings' : 'completed'
             job.updatedAt = Date.now()
             await persistJob(job)
           }
@@ -224,7 +233,7 @@ const server = http.createServer(async (req, res) => {
           job.status = isAbort ? 'cancelled' : 'error'
           job.error = isAbort ? 'Cancelled by user' : err instanceof Error ? err.message : 'Worker execution failed'
           job.updatedAt = Date.now()
-          await persistJob(job)
+          await persistJob(job).catch(error => console.error(`[worker] Could not persist terminal state for ${jobId}:`, error.message))
         } finally {
           controllers.delete(jobId)
         }
@@ -239,30 +248,26 @@ const server = http.createServer(async (req, res) => {
 
   const jobMatch = /^\/jobs\/([^/]+)$/.exec(url.pathname)
   if (jobMatch) {
-    const jobId = decodeURIComponent(jobMatch[1])
+    const jobId = jobMatch[1]
+    if (!/^job-[a-zA-Z0-9_-]+$/.test(jobId)) return sendJson(res, 404, { error: 'Job not found' })
+    const job = await loadJob(jobId)
+    if (!job || (job.owner ?? 'local') !== owner) return sendJson(res, 404, { error: 'Job not found' })
     if (req.method === 'GET') {
-      const job = await loadJob(jobId)
-      if (!job) {
-        sendJson(res, 404, { error: 'Job not found' })
-        return
-      }
-      sendJson(res, 200, job)
-      return
+      const { owner: _owner, ...snapshot } = job
+      return sendJson(res, 200, snapshot)
     }
     if (req.method === 'DELETE') {
-      const controller = controllers.get(jobId)
-      if (controller) {
-        controller.abort()
-        controllers.delete(jobId)
-      }
-      const job = await loadJob(jobId)
-      if (job && job.status === 'running') {
+      if (job.status === 'running') {
+        controllers.get(jobId)?.abort()
         job.status = 'cancelled'
         job.updatedAt = Date.now()
-        await persistJob(job)
+        try {
+          await persistJob(job)
+        } catch {
+          return sendJson(res, 500, { error: 'Cancellation could not be saved.' })
+        }
       }
-      sendJson(res, 200, { ok: true, jobId })
-      return
+      return sendJson(res, 200, { ok: true, jobId })
     }
   }
 
@@ -270,5 +275,5 @@ const server = http.createServer(async (req, res) => {
 })
 
 server.listen(PORT, HOST, () => {
-  console.log(`MDE Agent Background Worker listening on http://${HOST}:${PORT}`)
+  console.log(`MDE Agent Background Worker listening on http://${HOST}:${server.address().port}`)
 })

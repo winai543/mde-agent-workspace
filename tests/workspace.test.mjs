@@ -502,7 +502,7 @@ test('mde_patch_artifact applies surgical single and batch edits to active artif
   const batch = await executeMcpTool(
     studio,
     'mde_patch_artifact',
-    { editsJson: JSON.stringify([{ find: '- Alpha: 99', replace: '- Beta: 20' }, { find: '- Beta: 20', replace: '- Alpha: 100' }]) },
+    { editsJson: JSON.stringify([{ find: '- Alpha: 99', replace: '- Alpha: 100' }, { find: '- Beta: 20', replace: '- Beta: 21' }]) },
     { activeArtifact: { ...artifact, markdown: latestMd }, onUpdateActiveArtifact: (md) => { latestMd = md } },
   )
   assert.equal(batch.ok, true)
@@ -515,6 +515,18 @@ test('mde_patch_artifact applies surgical single and batch edits to active artif
     { activeArtifact: artifact },
   )
   assert.equal(miss.ok, false)
+})
+
+test('MDE patch rejects missing or ambiguous edits without saving an earlier edit', async () => {
+  const studio = getBuiltinMcpServers().find(s => s.id === 'mde-studio-mcp')
+  const artifact = { filename: 'report.md', markdown: 'Heading\nRevenue\nRevenue' }
+  for (const find of ['Revenue', 'Absent']) {
+    const result = await executeMcpTool(studio, 'mde_patch_artifact', {
+      edits: [{ find: 'Heading', replace: 'New heading' }, { find, replace: 'Sales' }],
+    }, { activeArtifact: artifact, onUpdateActiveArtifact: () => assert.fail('An invalid batch must not update the document') })
+    assert.equal(result.ok, false)
+    assert.match(result.content, /No edits applied/)
+  }
 })
 
 test('encodeSharedPreview and decodeSharedPreview round-trip Thai MDE version snapshots', async () => {

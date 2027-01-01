@@ -184,7 +184,7 @@ export interface TaskSession {
   id: string
   title: string
   mode: AgentMode
-  status: 'idle' | 'running' | 'completed' | 'error'
+  status: 'idle' | 'running' | 'completed' | 'completed-with-warnings' | 'error'
   pinned?: boolean
   createdAt: number
   updatedAt: number
@@ -221,4 +221,5 @@ export interface AgentSettings {
   showDiagnostics: boolean
   backgroundNotifications?: boolean
   backgroundWorkerUrl?: string
+  backgroundWorkerToken?: string
 }

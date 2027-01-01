@@ -16,7 +16,8 @@
     "mcp:browser": "node --env-file-if-exists=.env server/browser-mcp-server.mjs",
     "check": "npm test && npm run build",
     "postinstall": "node scripts/restore-domutils-export.mjs",
-    "test:browser-mcp": "node --test scripts/browser-mcp.integration.mjs"
+    "test:browser-mcp": "node --test scripts/browser-mcp.integration.mjs",
+    "test:worker": "node --test scripts/background-worker.integration.mjs"
   },
   "dependencies": {
     "@winai/mde": "^1.1.1",

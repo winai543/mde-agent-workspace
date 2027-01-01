@@ -25,6 +25,7 @@ interface PlanInput {
 }
 
 export interface FollowupInput {
+  warnings?: string[]
   prompt: string
   summary: string
   artifact?: Pick<Artifact, 'id' | 'title' | 'category' | 'markdown'>

@@ -76,7 +76,7 @@ export interface RemoteJobRequest {
 export interface RemoteJobSnapshot {
   jobId: string
   sessionId?: string
-  status: 'running' | 'completed' | 'error' | 'cancelled'
+  status: 'running' | 'completed' | 'completed-with-warnings' | 'error' | 'cancelled'
   plan?: AgentPlanItem[]
   steps?: AgentStep[]
   artifact?: Artifact | null
@@ -97,9 +97,21 @@ export function normalizeWorkerUrl(url: string): string {
   return url.trim().replace(/\/+$/, '')
 }
 
+export class WorkerAuthorizationError extends Error {}
+
+function workerHeaders(base: string, token?: string): Record<string, string> {
+  const url = new URL(base)
+  const local = url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+  if (url.protocol !== 'https:' && !local) {
+    throw new WorkerAuthorizationError('Use HTTPS for a worker outside localhost.')
+  }
+  return token?.trim() ? { Authorization: `Bearer ${token.trim()}` } : {}
+}
+
 export async function checkWorkerHealth(
   workerUrl: string,
   signal?: AbortSignal,
+  token?: string,
 ): Promise<{ ok: boolean; activeJobs?: number; version?: string; error?: string }> {
   const base = normalizeWorkerUrl(workerUrl)
   if (!/^https?:\/\//i.test(base)) {
@@ -107,6 +119,8 @@ export async function checkWorkerHealth(
   }
   try {
     const res = await fetch(`${base}/health`, {
+      headers: workerHeaders(base, token),
+      redirect: 'error',
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000),
     })
     if (!res.ok) return { ok: false, error: `HTTP ${res.status}` }
@@ -133,11 +147,13 @@ export async function submitRemoteJob(
   workerUrl: string,
   payload: RemoteJobRequest,
   signal?: AbortSignal,
+  token?: string,
 ): Promise<{ jobId: string }> {
   const base = normalizeWorkerUrl(workerUrl)
   const res = await fetch(`${base}/jobs`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...workerHeaders(base, token) },
+    redirect: 'error',
     body: JSON.stringify(payload),
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000),
   })
@@ -150,12 +166,14 @@ export async function submitRemoteJob(
   return { jobId: data.jobId }
 }
 
-export async function cancelRemoteJob(workerUrl: string, jobId: string): Promise<void> {
+export async function cancelRemoteJob(workerUrl: string, jobId: string, token?: string): Promise<void> {
   const base = normalizeWorkerUrl(workerUrl)
   if (!base || !jobId) return
   try {
     await fetch(`${base}/jobs/${encodeURIComponent(jobId)}`, {
       method: 'DELETE',
+      headers: workerHeaders(base, token),
+      redirect: 'error',
       signal: AbortSignal.timeout(5000),
     })
   } catch {
@@ -187,6 +205,7 @@ export async function pollRemoteJob(
   callbacks: RemoteJobCallbacks,
   signal?: AbortSignal,
   pollIntervalMs = 700,
+  token?: string,
 ): Promise<RemoteJobSnapshot> {
   const base = normalizeWorkerUrl(workerUrl)
   let lastUpdatedAt = -1
@@ -196,8 +215,11 @@ export async function pollRemoteJob(
     signal?.throwIfAborted()
     try {
       const res = await fetch(`${base}/jobs/${encodeURIComponent(jobId)}`, {
+        headers: workerHeaders(base, token),
+        redirect: 'error',
         signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(10000),
       })
+      if (res.status === 401) throw new WorkerAuthorizationError('Enter the worker access token in Settings to reconnect.')
       if (res.status === 404) {
         throw new Error('Background job not found on worker (it may have expired or been cleared).')
       }
@@ -223,7 +245,7 @@ export async function pollRemoteJob(
         return snap
       }
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') throw err
+      if (err instanceof WorkerAuthorizationError || (err instanceof DOMException && err.name === 'AbortError')) throw err
       consecutiveErrors++
       if (consecutiveErrors >= 5) {
         throw err

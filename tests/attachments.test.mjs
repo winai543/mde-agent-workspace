@@ -157,3 +157,96 @@ test('external agent retrieves an attachment passage outside the prompt preview'
   assert.equal(calls, 2)
   assert.equal(answer, 'Friday')
 })
+
+test('task tool catalog keeps one web reader and respects disabled tools', async () => {
+  const { selectTaskMcpTools } = await import('../src/lib/mcpTaskTools.ts')
+  const { getDefaultExternalMcpServers } = await import('../src/lib/mcpRegistry.ts')
+  const [server] = getDefaultExternalMcpServers()
+  const browser = { ...server, status: 'connected', tools: [
+    { name: 'browser_read_url' }, { name: 'browser_navigate' }, { name: 'browser_evaluate' },
+  ] }
+  const names = (prompt, mcp = browser) => selectTaskMcpTools([...getBuiltinMcpServers(), mcp], {
+    prompt, mode: 'auto', hasDocument: false, hasTextAttachment: false, hasCsv: false, hasArtifacts: false,
+  }).map(({ tool }) => tool.name)
+  assert.deepEqual(names('Hello'), [])
+  assert.deepEqual(names('สรุป https://example.com'), ['browser_read_url'])
+  assert.deepEqual(names('สรุป https://example.com', { ...browser, disabledTools: ['browser_read_url'] }), ['fetch_public_url'])
+  assert.deepEqual(names('run JavaScript'), ['browser_evaluate'])
+})
+
+test('Built-in tries Playwright before the enabled HTTP fallback', async t => {
+  const { getDefaultExternalMcpServers } = await import('../src/lib/mcpRegistry.ts')
+  const [server] = getDefaultExternalMcpServers()
+  const browser = { ...server, status: 'connected', tools: [{ name: 'browser_read_url' }] }
+  const hits = []
+  t.mock.method(globalThis, 'fetch', async (target, options) => {
+    if (String(target).includes('/mcp')) {
+      const { method, id } = JSON.parse(options.body)
+      if (method === 'initialize') return Response.json({ id, result: { protocolVersion: '2025-03-26' } })
+      if (method === 'notifications/initialized') return new Response(null, { status: 202 })
+      hits.push('playwright')
+      return Response.json({ id, result: { isError: true, content: [{ text: 'Browser timed out' }] } })
+    }
+    hits.push('http')
+    return new Response('Fallback content', { headers: { 'content-type': 'text/plain; charset=utf-8' } })
+  })
+  const artifacts = []
+  await runAgentTask('อ่าน https://www.example.com', 'auto', { provider: 'builtin' }, {
+    ...callbacks, onArtifactUpdate: artifact => artifacts.push(artifact),
+  }, undefined, { mcpServers: [...getBuiltinMcpServers(), browser] })
+  assert.deepEqual(hits, ['playwright', 'http'])
+  assert.match(artifacts[0].markdown, /Fallback content/)
+})
+
+test('a requested screenshot is saved and supplied as image evidence for analysis', async t => {
+  const { getDefaultExternalMcpServers } = await import('../src/lib/mcpRegistry.ts')
+  const [server] = getDefaultExternalMcpServers()
+  const inputSchema = { type: 'object', properties: {} }
+  const browser = { ...server, status: 'connected', tools: [{ name: 'browser_screenshot', inputSchema }] }
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aYz0AAAAASUVORK5CYII='
+  let sawImage = false
+  t.mock.method(globalThis, 'fetch', async (target, options) => {
+    const body = JSON.parse(options.body)
+    if (String(target).includes('/mcp')) {
+      if (body.method === 'initialize') return Response.json({ id: body.id, result: { protocolVersion: '2025-03-26' } })
+      if (body.method === 'notifications/initialized') return new Response(null, { status: 202 })
+      return Response.json({ id: body.id, result: { content: [{ type: 'image', mimeType: 'image/png', data: png }] } })
+    }
+    const tool = body.tools.find(tool => tool.function.name.endsWith('__browser_screenshot'))
+    if (!body.messages.some(message => message.role === 'tool')) {
+      return Response.json({ choices: [{ message: { role: 'assistant', tool_calls: [{
+        id: 'capture', type: 'function', function: { name: tool.function.name, arguments: '{}' },
+      }] } }] })
+    }
+    sawImage = body.messages.some(message => Array.isArray(message.content) && message.content.some(part =>
+      part.type === 'image_url' && part.image_url.url === 'data:image/png;base64,' + png))
+    return Response.json({ choices: [{ message: { role: 'assistant', content: '<summary>Screenshot captured.</summary>' } }] })
+  })
+  const artifacts = []
+  await runAgentTask('Capture and analyze a screenshot', 'auto', {
+    provider: 'custom', model: 'test', baseUrl: 'https://model.example.test/v1',
+    apiKey: '', llmStreaming: false, systemPrompt: '',
+  }, { ...callbacks, onArtifactUpdate: artifact => artifacts.push(artifact) }, undefined, { mcpServers: [browser] })
+  assert.equal(sawImage, true)
+  assert.equal(artifacts[0].image.base64, png)
+})
+
+test('an invalid replacement keeps an existing document and returns a warning status', async t => {
+  const invalid = '<summary>Finished successfully.</summary><artifact title="Report" filename="report.md"># Report\n\n```chart\ninvalid\n```\n</artifact>'
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    choices: [{ message: { role: 'assistant', content: invalid } }],
+  }))
+  const currentArtifact = { id: 'existing', title: 'Report', filename: 'report.md', category: 'report', markdown: '# Previous', updatedAt: 0 }
+  const writes = []
+  let summary
+  const result = await runAgentTask('Update my report', 'auto', {
+    provider: 'custom', baseUrl: 'https://model.example.test/v1', model: 'test',
+    apiKey: '', llmStreaming: false, systemPrompt: '',
+  }, { ...callbacks, onArtifactUpdate: artifact => writes.push(artifact), onSummaryUpdate: text => { summary = text } },
+  undefined, { currentArtifact })
+  assert.deepEqual(writes, [])
+  assert.equal(result.artifact.markdown, '# Previous')
+  assert.match(summary, /Completed with warnings/)
+  assert.match(summary, /existing document was kept/)
+  assert.doesNotMatch(summary, /Finished successfully/)
+})

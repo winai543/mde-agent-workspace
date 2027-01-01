@@ -514,12 +514,26 @@ export function SettingsModal({
                 <strong>completely closing the browser</strong>, start the optional worker with{' '}
                 <code>npm run worker</code> and enter its URL below (e.g. <code>http://localhost:8787</code>).
               </p>
+              <label className="block space-y-1">
+                <span>Worker access token</span>
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={settings.backgroundWorkerToken ?? ''}
+                  onChange={event => {
+                    onChange({ ...settings, backgroundWorkerToken: event.target.value })
+                    setWorkerResult(null)
+                  }}
+                  className="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs"
+                  placeholder="Required for authenticated workers"
+                />
+              </label>
               <div className="flex flex-wrap items-center gap-2">
                 <input
                   type="url"
                   value={settings.backgroundWorkerUrl ?? ''}
                   onChange={(e) => {
-                    onChange({ ...settings, backgroundWorkerUrl: e.target.value })
+                    onChange({ ...settings, backgroundWorkerUrl: e.target.value, backgroundWorkerToken: undefined })
                     setWorkerResult(null)
                   }}
                   placeholder="http://localhost:8787 (leave empty for browser-only)"
@@ -535,7 +549,7 @@ export function SettingsModal({
                   onClick={async () => {
                     setWorkerTesting(true)
                     setWorkerResult(null)
-                    const res = await checkWorkerHealth(settings.backgroundWorkerUrl ?? '')
+                    const res = await checkWorkerHealth(settings.backgroundWorkerUrl ?? '', undefined, settings.backgroundWorkerToken)
                     setWorkerResult({
                       ok: res.ok,
                       message: res.ok

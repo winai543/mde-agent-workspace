@@ -1,6 +1,7 @@
+import { getWebReaders, selectTaskMcpTools } from './mcpTaskTools.ts'
 import { csvQueryReport, csvReport, parseCsvQuery } from './csvReport.ts'
 import { createLlmClient, formatCachedTokens, readLlmText, readLlmUsage, toolRequestRejected, type LlmUsage } from './llmClient.ts'
-import { geminiParts, imageExtension, imageMessageContent, MAX_ATTACHMENTS } from './images.ts'
+import { geminiParts, imageByteSize, imageExtension, imageMessageContent, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, parseRasterImage } from './images.ts'
 import { generateLlmImages } from './llmImages.ts'
 import { getImageModel } from './llmSettings.ts'
 import { getRoleModel, getWorkflow, planLlmTask, type FollowupInput } from './llmWorkflow.ts'
@@ -14,13 +15,18 @@ import type {
   AttachedFile,
   ChatMessage,
   McpServerConfig,
+  RasterImage,
   TaskSession,
 } from '../types'
 import { validateMde } from './mde.ts'
+import { runDocumentTool } from './documentTools.ts'
 import { matchBuiltinScenario } from './scenarios.ts'
 import {
+  isWorkspaceBrowserMcp,
   executeMcpTool,
+  type McpCallResult,
   getActiveMcpTools,
+  terminateMcpSession,
   recallMemoryFacts,
 } from './mcpRegistry.ts'
 
@@ -32,6 +38,7 @@ export interface AgentRunCallbacks {
 }
 
 export interface AgentRunContext {
+  browserSessionKey?: string
   currentArtifact?: Artifact | null
   sessionArtifacts?: Pick<Artifact, 'id' | 'filename' | 'title' | 'category'>[]
   history?: ChatMessage[]
@@ -316,54 +323,50 @@ async function runBuiltinAgent(
     return
   }
 
-  // 2. Direct Public URL Fetch via web-fetch-mcp
-  const urlMatch = prompt.match(/https?:\/\/[^\s]+/i)
-  const webServer = findServer('web-fetch-mcp')
-  if (!attachments?.length && urlMatch && webServer && /fetch|read|analyze|summarize|get|inspect/.test(prompt.toLowerCase())) {
-    const targetUrl = urlMatch[0]
+  const urlMatch = prompt.match(/https?:\/\/[^\s<>"“”]+/i)
+  const isWebRead = /\b(?:fetch|read|analyze|summarize|get|inspect|open)\b|เปิด|อ่าน|สรุป|ดึงข้อมูล/i.test(prompt)
+  if (!attachments?.length && urlMatch && isWebRead) {
+    const url = urlMatch[0].replace(/[.,;!?]+$/, '')
+    const { browser, direct } = getWebReaders(getActiveMcpTools(mcpServers))
+    const readers = [browser, direct].filter(reader => reader !== undefined)
+    if (!readers.length) throw new Error('Enable Browser Automation or Web Context Fetcher in MCP Hub to read a URL.')
     const artifactId = makeId('art')
-    const plan: AgentPlanItem[] = [
-      { id: 'p-0', label: 'Fetch URL content via web-fetch-mcp', done: false },
-      { id: 'p-1', label: 'Format summary as an MDE document', done: false },
-    ]
-    callbacks.onPlanUpdate([...plan])
-    const step: AgentStep = {
-      id: makeId('step'),
-      kind: 'mcp',
-      title: 'Fetch Public URL',
-      detail: targetUrl,
-      command: `mcp.call web-fetch-mcp::fetch_public_url`,
-      mcpServer: webServer.name,
-      mcpTool: 'fetch_public_url',
-      status: 'running',
-      startedAt: Date.now(),
-      artifactId,
+    const plan: AgentPlanItem[] = [{ id: 'read-web', label: 'Read web page', done: false }]
+    const steps: AgentStep[] = []
+    callbacks.onPlanUpdate(plan)
+    for (const { server, tool } of readers) {
+      const step: AgentStep = {
+        id: makeId('step'), kind: 'mcp', title: 'Read web page', detail: url,
+        command: `mcp.call ${server.id}::${tool.name}`, mcpServer: server.name, mcpTool: tool.name,
+        status: 'running', startedAt: Date.now(), artifactId,
+      }
+      steps.push(step)
+      callbacks.onStepUpdate([...steps])
+      const result = await executeMcpTool(server, tool.name, { url }, { browserSessionKey: context.browserSessionKey }, signal)
+      const page = result.data as { url?: string; structuredContent?: { title?: string; url?: string; text?: string } } | undefined
+      const rendered = page?.structuredContent
+      const content = rendered?.text ?? result.content
+      const succeeded = result.ok && Boolean(content.trim())
+      step.status = succeeded ? 'done' : 'error'
+      step.finishedAt = Date.now()
+      step.output = succeeded ? `Read ${content.length} characters.` : result.ok ? 'The page contained no readable text.' : result.content
+      callbacks.onStepUpdate([...steps])
+      if (!succeeded) continue
+      callbacks.onPlanUpdate([{ ...plan[0], done: true }])
+      const visible = excerpt(content, 8000)
+      const fence = '`'.repeat(Math.max(3, ...(visible.match(/`+/g) ?? []).map(run => run.length + 1)))
+      callbacks.onArtifactUpdate({
+        id: artifactId,
+        title: rendered?.title || 'Web page',
+        filename: ensureUniqueFilename('web-page.md', context.sessionArtifacts ?? []),
+        category: 'report',
+        markdown: `# Web page\n\nSource: ${rendered?.url ?? page?.url ?? url}\n\n${fence}\n${visible}\n${fence}`,
+        updatedAt: Date.now(),
+      })
+      callbacks.onSummaryUpdate(`Read the page via **${server.name}**. The source excerpt is in Workspace.`, false)
+      return
     }
-    callbacks.onStepUpdate([step])
-    const res = await executeMcpTool(webServer, 'fetch_public_url', { url: targetUrl }, {}, signal)
-    step.status = res.ok ? 'done' : 'error'
-    step.finishedAt = Date.now()
-    step.output = res.ok ? `Fetched ${res.content.length} chars from ${targetUrl}` : res.content
-    plan[0].done = res.ok
-    plan[1].done = res.ok
-    callbacks.onPlanUpdate([...plan])
-    callbacks.onStepUpdate([step])
-
-    if (!res.ok) throw new Error(`Could not fetch ${targetUrl}: ${res.content}`)
-    const md = `# URL Context Summary\n\n**Source:** ${targetUrl}\n\n\`\`\`\n${excerpt(res.content, 3500)}\n\`\`\``
-    callbacks.onArtifactUpdate({
-      id: artifactId,
-      title: 'Web Fetch Summary',
-      filename: 'web-fetch-summary.md',
-      category: 'report',
-      markdown: md,
-      updatedAt: Date.now(),
-    })
-    callbacks.onSummaryUpdate(
-      `Fetched **${targetUrl}** via \`web-fetch-mcp\`. Review the content in the **Workspace** panel.`,
-      false,
-    )
-    return
+    throw new Error(`Could not read the page. ${steps.map(step => `${step.mcpServer}: ${step.output}`).join(' · ')}`)
   }
 
   // Handle attached files in Built-in mode
@@ -374,6 +377,7 @@ async function runBuiltinAgent(
     const steps: AgentStep[] = []
     const summaries: string[] = []
     let written = 0
+    const warnings: string[] = []
     callbacks.onPlanUpdate([...plan])
     for (const [i, file] of attachments.entries()) {
       signal?.throwIfAborted()
@@ -391,6 +395,7 @@ async function runBuiltinAgent(
         const reason = error instanceof Error ? error.message : 'Unable to read file.'
         steps[i] = { ...step, status: 'error', finishedAt: Date.now(), output: reason }
         summaries.push(`**${file.name}** — ${reason}`)
+        warnings.push(`Could not process ${file.name}.`)
         callbacks.onStepUpdate([...steps])
         continue
       }
@@ -410,8 +415,9 @@ async function runBuiltinAgent(
       summaries.push(result.summary)
     }
     if (!written) throw new Error(summaries.join('\n'))
-    callbacks.onSummaryUpdate(summaries.join('\n\n'), false)
-    return
+    const summary = (warnings.length ? '**Completed with warnings**\n\n' : '') + summaries.join('\n\n')
+    callbacks.onSummaryUpdate(summary, false)
+    return { prompt, summary, warnings }
   }
 
   if (parseCsvQuery(prompt)) {
@@ -521,21 +527,17 @@ async function runBuiltinAgent(
     }
 
     if (def.kind === 'validate') {
-      const mdeServer = findServer('mde-studio-mcp')
-      if (mdeServer) {
-        step.kind = 'mcp'
-        step.mcpServer = mdeServer.name
-        step.mcpTool = scenario.category === 'email' ? 'mde_compile_email' : 'mde_validate'
-        step.command = `mcp.call mde-studio-mcp::${step.mcpTool}`
-        const mcpRes = await executeMcpTool(
-          mdeServer,
-          step.mcpTool,
-          { markdown: fullMd },
-          { theme: 'light' },
-          signal,
-        )
-        step.output = mcpRes.content
-        if (!mcpRes.ok) step.status = 'error'
+      const isEmail = scenario.category === 'email'
+      step.command = isEmail ? 'workspace.compile-email' : 'workspace.validate'
+      try {
+        const result = await runDocumentTool(isEmail ? 'mde_compile_email' : 'mde_validate', fullMd, 'light')
+        signal?.throwIfAborted()
+        step.output = result.content
+        if ('valid' in result.data && result.data.valid === false) step.status = 'error'
+      } catch (error) {
+        signal?.throwIfAborted()
+        step.status = 'error'
+        step.output = error instanceof Error ? error.message : 'Unable to validate the document.'
       }
     } else if (def.kind === 'analyze' && scenario.category === 'demo') {
       const dataServer = findServer('data-analytics-mcp')
@@ -1013,17 +1015,18 @@ async function runExternalLlmAgent(
     ? makeId('art')
     : currentArtifact!.id
   const workflow = getWorkflow(settings)
-  const availableTools = (settings.llmTools === false ? [] : getActiveMcpTools(mcpServers)).sort((a, b) =>
-    a.qualifiedName.localeCompare(b.qualifiedName, 'en'))
-  const canReadSource = Boolean(currentArtifact || attachments.some(file => !file.image))
-  if (!canReadSource) {
-    const readIndex = availableTools.findIndex(({ server, tool }) =>
-      server.id === 'mde-studio-mcp' && tool.name === 'mde_read_source')
-    if (readIndex >= 0) availableTools.splice(readIndex, 1)
-  }
-  let activeTools = availableTools
+  const availableTools = settings.llmTools === false ? [] : selectTaskMcpTools(mcpServers, {
+    prompt,
+    priorPrompt: [...history].reverse().find(message => message.role === 'user')?.content,
+    mode,
+    hasDocument: Boolean(currentArtifact),
+    hasTextAttachment: attachments.some(file => !file.image),
+    hasCsv: attachments.some(file => /\.csv$/i.test(file.name)),
+    hasArtifacts: Boolean(currentArtifact || sessionArtifacts.length || sessions.some(session => session.artifacts.length)),
+  })
+  const directWebFallback = settings.llmTools === false ? undefined : getWebReaders(getActiveMcpTools(mcpServers)).direct
   let planOutline: string[] = []
-  const recalledFacts = mcpServers.some(s => s.id === 'workspace-memory-mcp' && s.enabled && s.status === 'connected' && !s.disabledTools?.includes('memory_recall'))
+  const recalledFacts = settings.llmTools !== false && mcpServers.some(s => s.id === 'workspace-memory-mcp' && s.enabled && s.status === 'connected' && !s.disabledTools?.includes('memory_recall'))
     ? recallMemoryFacts(prompt)
     : []
 
@@ -1086,8 +1089,7 @@ async function runExternalLlmAgent(
       planOutline = planned.steps
       plan[0].outline = planOutline
       plannedToolIds = [...planned.tools]
-      // Keep activeTools stable (the full sorted enabled catalog) so OpenAI/Gemini
-      // native prompt prefix caching hits across turns; pass planner picks as guidance.
+      // Keep the same task-scoped catalog throughout this run so follow-up tool calls remain available.
       step.status = 'done'
       step.output = [
         ...planOutline.map((item, index) => `${index + 1}. ${item}`),
@@ -1097,7 +1099,7 @@ async function runExternalLlmAgent(
     } catch {
       signal?.throwIfAborted()
       step.status = 'error'
-      step.output = 'Planner unavailable or returned an invalid plan. The main model will use the enabled MCP registry.'
+      step.output = 'Planner unavailable or returned an invalid plan. The main model will use the tools selected for this task.'
       plan[0].label = 'Prepare context with the main model'
     }
     step.finishedAt = Date.now()
@@ -1106,7 +1108,7 @@ async function runExternalLlmAgent(
     callbacks.onStepUpdate([...steps])
   }
 
-  const toolMap = new Map(activeTools.map((entry) => [entry.qualifiedName, entry]))
+  const toolMap = new Map(availableTools.map((entry) => [entry.qualifiedName, entry]))
   let lastCacheReport = ''
   const reportUsage = (usage?: LlmUsage) => {
     if (usage?.cachedInputTokens !== undefined) lastCacheReport = formatCachedTokens(usage)
@@ -1158,7 +1160,7 @@ async function runExternalLlmAgent(
     ? `[Advisory plan]\n${JSON.stringify({ steps: planOutline, ...(plannedToolIds.length ? { recommendedTools: plannedToolIds } : {}) })}\n\n`
     : ''
   const modeBlueprint = getModeBlueprint(mode, prompt)
-  const sourceGuidance = activeTools.some(({ tool }) => tool.name === 'mde_read_source')
+  const sourceGuidance = availableTools.some(({ tool }) => tool.name === 'mde_read_source')
     ? 'When a source preview is truncated, use mde_read_source to find relevant evidence before making claims about omitted text.\n\n' : ''
   const userTurnText = `${sourceGuidance}${sessionFilesContext}${artifactContext}${attachmentContext}${memoryContext}${mcpInstructionsContext}${outline}${modeBlueprint}[Mode: ${mode}]\n${prompt}`
   const currentImages = attachments.flatMap(attachment => attachment.image ? [attachment.image] : [])
@@ -1186,19 +1188,19 @@ async function runExternalLlmAgent(
     if (summaryDraft) {
       callbacks.onSummaryUpdate(summaryDraft, true)
     }
-    if (artifactDraft && artifactDraft.length > 20) {
+    if (!currentArtifact && artifactDraft && artifactDraft.length > 20) {
       callbacks.onArtifactUpdate({
         id: artifactId,
-        title: currentArtifact?.title ?? prompt.slice(0, 60),
-        filename: currentArtifact?.filename ?? 'agent-output.md',
-        category: inferCategoryFromModeAndMarkdown(mode, artifactDraft, currentArtifact?.category),
+        title: prompt.slice(0, 60),
+        filename: 'agent-output.md',
+        category: inferCategoryFromModeAndMarkdown(mode, artifactDraft),
         markdown: artifactDraft,
         updatedAt: now,
       })
     }
   }
 
-  const tools = activeTools.map(({ qualifiedName, tool }) => ({
+  const tools = availableTools.map(({ qualifiedName, tool }) => ({
     name: qualifiedName,
     description: tool.description || tool.name,
     parameters: tool.inputSchema,
@@ -1243,7 +1245,7 @@ async function runExternalLlmAgent(
       }
     }
     const validArgs = parsedArgs && typeof parsedArgs === 'object' && !Array.isArray(parsedArgs)
-    const result = !entry ? { ok: false, content: `Tool ${name} not found` } :
+    let result = !entry ? { ok: false, content: `Tool ${name} not found` } :
       !validArgs ? { ok: false, content: 'Tool arguments must be a JSON object.' } :
         await executeMcpTool(
           entry.server,
@@ -1251,6 +1253,7 @@ async function runExternalLlmAgent(
           parsedArgs as Record<string, unknown>,
           {
             activeArtifact: workingArtifact,
+            browserSessionKey: context.browserSessionKey,
             attachments,
             sessions,
             theme: settings.theme,
@@ -1258,12 +1261,46 @@ async function runExternalLlmAgent(
               patchedMarkdown = nextMd
               if (workingArtifact) {
                 workingArtifact = { ...workingArtifact, markdown: nextMd, updatedAt: Date.now() }
-                callbacks.onArtifactUpdate(workingArtifact)
               }
             },
           },
           signal,
         )
+
+    if (entry?.tool.name === 'browser_read_url' &&
+        isWorkspaceBrowserMcp(entry.server) && directWebFallback && validArgs &&
+        (!result.ok || !((result as McpCallResult).data as { structuredContent?: { text?: string } } | undefined)?.structuredContent?.text?.trim())) {
+      const reason = result.ok ? 'The browser returned no readable text.' : result.content
+      const fallback = await executeMcpTool(directWebFallback.server, directWebFallback.tool.name,
+        parsedArgs as Record<string, unknown>, {}, signal)
+      result = { ...fallback, content: `Playwright: ${reason}\n\nDirect HTTP fallback (${fallback.ok ? 'succeeded' : 'failed'}):\n${fallback.content}` }
+      step.detail = `Server: ${entry.server.name} · HTTP fallback: ${fallback.ok ? 'succeeded' : 'failed'}`
+    }
+
+    let screenshot: RasterImage | undefined
+    if (result.ok && entry && isWorkspaceBrowserMcp(entry.server) && entry.tool.name === 'browser_screenshot') {
+      const blocks = (result as McpCallResult).data as { content?: Array<{ type?: string; data?: string }> } | undefined
+      const image = parseRasterImage(blocks?.content?.find(block => block.type === 'image')?.data)
+      if (image) {
+        const shotId = makeId('img')
+        const filename = `browser-screenshot-${shotId.slice(4)}.${imageExtension(image)}`
+        callbacks.onArtifactUpdate({
+          id: shotId, filename, title: 'Browser screenshot', category: 'image',
+          markdown: '', image, updatedAt: Date.now(),
+        })
+        step.artifactId = shotId
+        const analysisRequested = /\b(?:analyze|analyse|inspect|review|describe|what do you see)\b|วิเคราะห์|อธิบาย|ตรวจ|ดูว่า/i.test(prompt)
+        if (analysisRequested && imageByteSize(image) <= MAX_ATTACHMENT_BYTES) screenshot = image
+        result = {
+          ...result,
+          content: `${result.content} Saved as ${filename}.${
+            analysisRequested && !screenshot ? ' The image is too large to send to the model. Use the saved artifact for inspection.' : ''
+          }`,
+        }
+      } else {
+        result = { ok: false, content: 'Browser MCP did not return a valid screenshot image.' }
+      }
+    }
 
     step.status = result.ok ? 'done' : 'error'
     step.finishedAt = Date.now()
@@ -1273,7 +1310,7 @@ async function runExternalLlmAgent(
       step.snapshotMarkdown = patchedMarkdown
     }
     callbacks.onStepUpdate([...steps])
-    return result.content
+    return { text: result.content, screenshot }
   }
 
   let rawText = ''
@@ -1337,12 +1374,18 @@ async function runExternalLlmAgent(
       // Gemini requires the original model parts, including thought signatures, in tool follow-ups.
       contents.push({ role: 'model', parts })
       const results = []
+      const screenshots: RasterImage[] = []
       for (const { id, name, args } of calls) {
+        const result = await callTool(name, args ?? {})
         results.push({
-          functionResponse: { ...(id ? { id } : {}), name, response: { result: await callTool(name, args ?? {}) } },
+          functionResponse: { ...(id ? { id } : {}), name, response: { result: result.text } },
         })
+        if (result.screenshot) screenshots.push(result.screenshot)
       }
       contents.push({ role: 'user', parts: results })
+      if (screenshots.length) contents.push({
+        role: 'user', parts: geminiParts('Screenshot evidence captured by the browser tool.', screenshots),
+      })
       finalBody = { ...body, tools: geminiTools, toolConfig: { functionCallingConfig: { mode: 'NONE' } } }
     }
   } else {
@@ -1386,11 +1429,16 @@ async function runExternalLlmAgent(
       rawText = ''
       if (responses) messages.push(...output)
       else messages.push(message)
+      const screenshots: RasterImage[] = []
       for (const { id, name, args } of calls) {
         const result = await callTool(name, args)
-        messages.push(responses ? { type: 'function_call_output', call_id: id, output: result } :
-          { role: 'tool', tool_call_id: id, content: result })
+        messages.push(responses ? { type: 'function_call_output', call_id: id, output: result.text } :
+          { role: 'tool', tool_call_id: id, content: result.text })
+        if (result.screenshot) screenshots.push(result.screenshot)
       }
+      if (screenshots.length) messages.push({
+        role: 'user', content: imageMessageContent(format, 'Screenshot evidence captured by the browser tool.', screenshots),
+      })
       if (responses || settings.provider === 'openai') finalBody = {
         ...body, tools: wireTools, tool_choice: 'none',
         ...(responses ? { include: ['reasoning.encrypted_content'] } : {}),
@@ -1511,6 +1559,10 @@ ${parsed.summary}`
     callbacks.onStepUpdate([...steps])
   }
 
+  const warnings: string[] = []
+  if (!parsed.artifactMarkdown && !patchedMarkdown && steps.some(step => step.mcpTool === 'mde_patch_artifact' && step.status === 'error')) {
+    warnings.push('The requested edits could not be applied. The existing document was kept.')
+  }
   const rawDeliverable = parsed.artifactMarkdown ?? patchedMarkdown
   if (!parsed.artifactMarkdown && patchedMarkdown && workingArtifact) {
     parsed = {
@@ -1553,12 +1605,10 @@ ${parsed.summary}`
 
     const validateStep: AgentStep = {
       id: makeId('step'),
-      kind: 'mcp',
-      title: 'Validate artifact via MDE Studio MCP',
+      kind: 'validate',
+      title: 'Validate MDE artifact',
       detail: `Found ${allIssues.length} issue(s) in ${parsed.filename}`,
-      command: `mcp.call mde-studio-mcp::mde_validate`,
-      mcpServer: 'MDE Studio Server',
-      mcpTool: 'mde_validate',
+      command: 'workspace.validate',
       output:
         allIssues.length === 0
           ? 'Validation passed: 0 directive or chart issues.'
@@ -1631,9 +1681,7 @@ ${finalMarkdown}
 
         const repairedRaw = await generate(repairBody, undefined, undefined, reportUsage)
         const repairedParsed = parseLlmResponse(repairedRaw, parsed.artifactTitle, mode)
-        const candidate =
-          repairedParsed.artifactMarkdown ??
-          repairedRaw.replace(/^```(?:markdown|md)?\s*\r?\n/i, '').replace(/\r?\n```\s*$/i, '').trim()
+        const candidate = repairedParsed.artifactMarkdown ? normalizeMdeMarkdown(repairedParsed.artifactMarkdown) : null
 
         if (candidate) {
           const nextDiag = validateMde(candidate)
@@ -1678,28 +1726,41 @@ ${finalMarkdown}
       if (!improved) break
     }
 
-    callbacks.onArtifactUpdate({
-      id: artifactId,
-      title: parsed.artifactTitle,
-      filename: parsed.filename,
-      category: parsed.category,
-      markdown: finalMarkdown,
-      updatedAt: Date.now(),
-      diagnosticsCount: diagnostics.length + chartIssues.length,
-    })
+    if (allIssues.length) {
+      warnings.push(`Document validation still reports ${allIssues.length} issue(s). See Log for details.`)
+    }
+    if (allIssues.length && currentArtifact?.id === artifactId) {
+      warnings.push('The existing document was kept.')
+      finalMarkdown = null
+    }
+    if (finalMarkdown) {
+      callbacks.onArtifactUpdate({
+        id: artifactId,
+        title: parsed.artifactTitle,
+        filename: parsed.filename,
+        category: parsed.category,
+        markdown: finalMarkdown,
+        updatedAt: Date.now(),
+        diagnosticsCount: allIssues.length,
+      })
+    }
   }
 
-  plan[2].done = true
+  plan[2].done = warnings.length === 0
   if (lastCacheReport) steps.push({
     id: makeId('step'), kind: 'analyze', title: 'Prompt cache usage', detail: model,
     output: `Latest provider report: ${lastCacheReport}.`, status: 'done', startedAt: Date.now(), finishedAt: Date.now(),
   })
   callbacks.onPlanUpdate([...plan])
   callbacks.onStepUpdate([...steps])
-  callbacks.onSummaryUpdate(parsed.summary, false)
+  const summary = warnings.length
+    ? `**Completed with warnings**\n\n${warnings.join(' ')}${finalMarkdown ? '\n\nThe generated draft is available in Workspace.' : ''}`
+    : parsed.summary
+  callbacks.onSummaryUpdate(summary, false)
   return {
     prompt,
-    summary: parsed.summary,
+    summary,
+    warnings,
     artifact: finalMarkdown ? {
       id: artifactId, title: parsed.artifactTitle, category: parsed.category, markdown: finalMarkdown,
     } : currentArtifact ?? undefined,
@@ -1741,10 +1802,17 @@ export async function runAgentTask(
     callbacks.onSummaryUpdate(images.length === 1 ? 'Image ready in the Workspace.' : `${images.length} images ready in the Workspace.`, false)
     return
   }
-  if (settings.provider !== 'builtin') {
-    return runExternalLlmAgent(prompt, mode, settings, context, callbacks, signal)
-  } else {
+  const browsers = context.mcpServers?.filter(server => server.enabled && isWorkspaceBrowserMcp(server)) ?? []
+  const browserSessionKey = browsers.length ? makeId('browser-run') : undefined
+  const runContext = { ...context, browserSessionKey }
+  try {
+    if (settings.provider !== 'builtin') {
+      return await runExternalLlmAgent(prompt, mode, settings, runContext, callbacks, signal)
+    }
     if (references.length) throw new Error('Connect a vision-capable model in Settings to read attached images.')
-    await runBuiltinAgent(prompt, mode, context, callbacks, signal)
+    return (await runBuiltinAgent(prompt, mode, runContext, callbacks, signal)) ?? undefined
+  } finally {
+    if (browserSessionKey) await Promise.all(browsers.map(browser =>
+      terminateMcpSession({ ...browser, id: `${browser.id}:${browserSessionKey}` })))
   }
 }

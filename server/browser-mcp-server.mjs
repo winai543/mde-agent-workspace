@@ -11,6 +11,9 @@
  */
 
 import http from 'node:http'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { randomUUID } from 'node:crypto'
+import { serviceAccess } from './service-access.mjs'
 import { existsSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
 import { chromium } from 'playwright-core'
@@ -170,16 +173,18 @@ function assertWebUrl(url) {
 class BrowserManager {
   context = null
   launchPromise = null
-  activePage = null
+  scope = new AsyncLocalStorage()
   pageIds = new WeakMap()
   nextPageId = 0
   pending = Promise.resolve()
   closing = false
 
-  run(operation) {
+  constructor(profile) { this.profile = profile }
+
+  run(session, operation) {
     const result = this.pending.then(() => {
       if (this.closing) throw new Error('Browser MCP is shutting down.')
-      return operation()
+      return this.scope.run(session, operation)
     })
     this.pending = result.catch(() => {})
     return result
@@ -197,7 +202,7 @@ class BrowserManager {
   async launch() {
     const executablePath = findChromeExecutable()
     if (!executablePath) throw new Error('Install Chrome or Chromium, or set MDE_CHROME_PATH to its executable.')
-    const context = await chromium.launchPersistentContext(PROFILE_DIR, {
+    const context = await chromium.launchPersistentContext(this.profile, {
       executablePath,
       headless: true,
       viewport: { width: 1280, height: 860 },
@@ -210,19 +215,33 @@ class BrowserManager {
     context.once('close', () => {
       if (this.context === context) {
         this.context = null
-        this.activePage = null
       }
     })
     this.context = context
     return context
   }
 
+  trackPage(page) {
+    const scope = this.scope.getStore()
+    scope.pages.add(page)
+    page.once('close', () => scope.pages.delete(page))
+    page.on('popup', popup => this.scope.run(scope, () => this.trackPage(popup)))
+    return page
+  }
+
   async getPage() {
     const context = await this.getContext()
-    if (!this.activePage || this.activePage.isClosed()) {
-      this.activePage = context.pages()[0] ?? await context.newPage()
+    const scope = this.scope.getStore()
+    if (!scope.activePage || scope.activePage.isClosed()) {
+      scope.activePage = scope.pages.values().next().value ?? this.trackPage(await context.newPage())
     }
-    return this.activePage
+    return scope.activePage
+  }
+
+  async closeScope(session) {
+    await this.run(session, async () => {
+      await Promise.all([...session.pages].map(page => page.close().catch(() => {})))
+    })
   }
 
   async pageInfo(page) {
@@ -243,9 +262,24 @@ class BrowserManager {
     return this.extractContent({ maxChars: 6000 })
   }
 
-  async extractContent({ selector, maxChars = 8000, includeLinks = false } = {}) {
+  async readUrl(url) {
+    assertWebUrl(url)
+    await this.getPage()
+    const context = await this.getContext()
+    const page = await context.newPage()
+    try {
+      const response = await page.goto(url, { waitUntil: 'domcontentloaded' })
+      if (response && !response.ok()) throw new Error(`Page returned HTTP ${response.status()}.`)
+      await page.locator('body').waitFor({ state: 'attached' })
+      return await this.extractContent({ includeLinks: true }, page)
+    } finally {
+      await page.close().catch(() => {})
+    }
+  }
+
+  async extractContent({ selector, maxChars = 8000, includeLinks = false } = {}, page) {
     const limit = Math.min(20000, Math.max(500, Number(maxChars) || 8000))
-    const page = await this.getPage()
+    if (!page || page.isClosed()) page = await this.getPage()
     if (selector) await page.locator(selector).first().waitFor({ state: 'attached' })
     return page.evaluate(({ selector, limit, includeLinks }) => {
       const root = selector ? document.querySelector(selector) : document.querySelector('main, article') ?? document.body
@@ -365,13 +399,14 @@ class BrowserManager {
   async manageTabs({ action = 'list', index = 0, url } = {}) {
     const context = await this.getContext()
     const active = await this.getPage()
+    const scope = this.scope.getStore()
     if (action === 'new') {
       if (url) assertWebUrl(url)
       const page = await context.newPage()
       try {
         if (url) await page.goto(url, { waitUntil: 'domcontentloaded' })
         const info = await this.pageInfo(page)
-        this.activePage = page
+        scope.activePage = this.trackPage(page)
         if (!this.pageIds.has(page)) this.pageIds.set(page, String(++this.nextPageId))
         return { action, activeTab: { id: this.pageIds.get(page), ...info } }
       } catch (error) {
@@ -379,7 +414,7 @@ class BrowserManager {
         throw error
       }
     }
-    const pages = context.pages()
+    const pages = [...scope.pages]
     if (action === 'list') {
       const tabs = await Promise.all(pages.map(async (page, index) => ({
         index, active: page === active, ...await this.pageInfo(page),
@@ -391,11 +426,11 @@ class BrowserManager {
     if (!target) throw new Error(`Tab index ${index} not found.`)
     const info = await this.pageInfo(target)
     if (action === 'switch') {
-      this.activePage = target
+      scope.activePage = target
       return { action, activeTab: { index, ...info } }
     }
     await target.close()
-    if (target === this.activePage) this.activePage = null
+    if (target === scope.activePage) scope.activePage = null
     return { action, closed: info }
   }
 
@@ -406,7 +441,14 @@ class BrowserManager {
   }
 }
 
-const browser = new BrowserManager()
+const browsers = new Map()
+function browserFor(owner) {
+  if (!browsers.has(owner)) {
+    const profile = owner === 'local' ? PROFILE_DIR : path.join(PROFILE_DIR, 'accounts', owner)
+    browsers.set(owner, new BrowserManager(profile))
+  }
+  return browsers.get(owner)
+}
 
 // ============================================================================
 // MCP Tool, Resource, and Prompt Definitions
@@ -425,6 +467,16 @@ const MCP_TOOLS = [
         maxResults: { type: 'number', description: 'Maximum results to return (default 8, max 15)' },
       },
       required: ['query'],
+    },
+  },
+  {
+    name: 'browser_read_url',
+    description: 'Read text and links from a web URL in a temporary tab without changing the active tab. Use for reading and summarizing sources.',
+    annotations: { readOnlyHint: true, openWorldHint: true },
+    inputSchema: {
+      type: 'object',
+      properties: { url: { type: 'string', description: 'Full http:// or https:// URL' } },
+      required: ['url'],
     },
   },
   {
@@ -545,17 +597,32 @@ const MCP_PROMPTS = [
 // MCP Streamable HTTP Server (JSON-RPC 2.0)
 // ============================================================================
 
-const sessions = new Set()
+const sessions = new Map()
+const sessionLifetime = 30 * 60_000
 
 function corsHeaders(extra = {}) {
   return {
-    'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version',
     'Access-Control-Expose-Headers': 'Mcp-Session-Id',
     ...extra,
   }
 }
+
+const authorize = serviceAccess({
+  host: HOST, tokensVar: 'MDE_BROWSER_MCP_TOKENS', originsVar: 'MDE_BROWSER_MCP_ORIGINS', headers: corsHeaders(),
+})
+
+function removeSession(id, session) {
+  sessions.delete(id)
+  void browsers.get(session.owner)?.closeScope(session).catch(() => {})
+}
+
+setInterval(() => {
+  for (const [id, session] of sessions) {
+    if (Date.now() - session.lastUsed > sessionLifetime) removeSession(id, session)
+  }
+}, 60_000).unref()
 
 function sendJson(res, status, data, extraHeaders = {}) {
   res.writeHead(status, corsHeaders({ 'Content-Type': 'application/json; charset=utf-8', ...extraHeaders }))
@@ -564,16 +631,30 @@ function sendJson(res, status, data, extraHeaders = {}) {
 
 async function readJsonBody(req) {
   const chunks = []
-  for await (const chunk of req) chunks.push(chunk)
-  return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  let bytes = 0
+  for await (const chunk of req) {
+    bytes += chunk.length
+    if (bytes > 1024 * 1024) throw new Error('Request body exceeds 1 MB.')
+    chunks.push(chunk)
+  }
+  const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('Expected a JSON-RPC object.')
+  return body
 }
 
-async function handleToolCall(name, args = {}) {
+async function handleToolCall(browser, name, args = {}) {
   if (name === 'browser_search_web') {
     const data = await browser.searchWeb(args.query, args.maxResults)
     const lines = data.results.map((r, i) => `${i + 1}. **${r.title}**\n   ${r.url}\n   ${r.snippet}`)
     return {
       content: [{ type: 'text', text: lines.length ? lines.join('\n\n') : `No results found for "${data.query}".` }],
+      structuredContent: data,
+    }
+  }
+  if (name === 'browser_read_url') {
+    const data = await browser.readUrl(args.url)
+    return {
+      content: [{ type: 'text', text: JSON.stringify(data) }],
       structuredContent: data,
     }
   }
@@ -622,13 +703,10 @@ async function handleToolCall(name, args = {}) {
 }
 
 const server = http.createServer(async (req, res) => {
-  if (req.method === 'OPTIONS') {
-    res.writeHead(204, corsHeaders())
-    res.end()
-    return
-  }
+  const owner = authorize(req, res)
+  if (!owner) return
 
-  const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`)
+  const url = new URL(req.url || '/', 'http://localhost')
 
   if (req.method === 'GET' && url.pathname === '/health') {
     sendJson(res, 200, {
@@ -636,7 +714,7 @@ const server = http.createServer(async (req, res) => {
       name: 'browser-automation-mcp',
       engine: 'playwright',
       chromeFound: Boolean(findChromeExecutable()),
-      activeSessions: sessions.size,
+      activeSessions: [...sessions.values()].filter(session => session.owner === owner).length,
     })
     return
   }
@@ -646,9 +724,12 @@ const server = http.createServer(async (req, res) => {
     return
   }
 
+  const sessionId = req.headers['mcp-session-id']
+  const existingSession = sessions.get(sessionId)
+  const session = existingSession?.owner === owner ? existingSession : undefined
   if (req.method === 'DELETE') {
-    const sid = req.headers['mcp-session-id']
-    if (typeof sid === 'string') sessions.delete(sid)
+    if (!session) return sendJson(res, 404, { error: 'MCP session not found.' })
+    removeSession(sessionId, session)
     res.writeHead(204, corsHeaders())
     res.end()
     return
@@ -670,8 +751,11 @@ const server = http.createServer(async (req, res) => {
   const { id, method, params = {} } = body
 
   if (method === 'initialize') {
-    const sessionId = `bmcp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
-    sessions.add(sessionId)
+    if ([...sessions.values()].filter(session => session.owner === owner).length >= 128) {
+      return sendJson(res, 429, { error: 'Too many open MCP sessions for this account.' })
+    }
+    const sessionId = randomUUID()
+    sessions.set(sessionId, { owner, lastUsed: Date.now(), pages: new Set(), activePage: null })
     sendJson(
       res,
       200,
@@ -690,6 +774,10 @@ const server = http.createServer(async (req, res) => {
     )
     return
   }
+
+  if (!session) return sendJson(res, 404, { error: 'MCP session not found.' })
+  session.lastUsed = Date.now()
+  const browser = browserFor(owner)
 
   if (method === 'notifications/initialized') {
     res.writeHead(202, corsHeaders())
@@ -722,7 +810,7 @@ const server = http.createServer(async (req, res) => {
       if (params.uri !== 'browser://current/page') {
         throw new Error(`Unknown resource URI: ${params.uri}`)
       }
-      const data = await browser.run(() => browser.extractContent({ maxChars: 8000, includeLinks: true }))
+      const data = await browser.run(session, () => browser.extractContent({ maxChars: 8000, includeLinks: true }))
       sendJson(res, 200, {
         jsonrpc: '2.0',
         id,
@@ -771,7 +859,7 @@ const server = http.createServer(async (req, res) => {
 
   if (method === 'tools/call') {
     try {
-      const result = await browser.run(() => handleToolCall(params.name, params.arguments || {}))
+      const result = await browser.run(session, () => handleToolCall(browser, params.name, params.arguments || {}))
       sendJson(res, 200, { jsonrpc: '2.0', id, result })
     } catch (err) {
       sendJson(res, 200, {
@@ -796,7 +884,7 @@ const server = http.createServer(async (req, res) => {
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.once(sig, () => {
     server.close()
-    void browser.shutdown().catch(error => {
+    void Promise.all([...browsers.values()].map(browser => browser.shutdown())).catch(error => {
       console.error('Could not close the Playwright browser:', error.message)
       process.exitCode = 1
     })

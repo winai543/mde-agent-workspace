@@ -1,3 +1,4 @@
+import { collectNumber, numericStats } from './numericStats.ts'
 import type {
   AgentMemoryFact,
   Artifact,
@@ -20,6 +21,7 @@ const MAX_PAGINATION_PAGES = 20
 
 export interface McpRuntimeContext {
   activeArtifact?: Artifact | null
+  browserSessionKey?: string
   attachments?: AttachedFile[]
   sessions?: TaskSession[]
   theme?: MdeTheme
@@ -481,6 +483,10 @@ export function getBuiltinMcpServers(): McpServerConfig[] {
 
 export const DEFAULT_BROWSER_MCP_ID = 'browser-automation-mcp'
 export const DEFAULT_BROWSER_MCP_URL = 'http://127.0.0.1:8788/mcp'
+
+export function isWorkspaceBrowserMcp(server: Pick<McpServerConfig, 'id' | 'kind' | 'serverInfo'>) {
+  return server.kind === 'external' && (server.id === DEFAULT_BROWSER_MCP_ID || server.serverInfo?.name === DEFAULT_BROWSER_MCP_ID)
+}
 
 export function getDefaultExternalMcpServers(browserMcpUrl?: string): McpServerConfig[] {
   const url = browserMcpUrl?.trim() || DEFAULT_BROWSER_MCP_URL
@@ -1337,68 +1343,40 @@ async function executeBuiltinTool(
         throw new Error('No active artifact open to patch. Output a full <artifact> block instead.')
       }
 
-      type PatchOp = { find: string; replace: string }
-      const ops: PatchOp[] = []
-
-      if (typeof args.find === 'string' && args.find.length > 0) {
-        ops.push({ find: args.find, replace: typeof args.replace === 'string' ? args.replace : '' })
-      }
-
-      if (Array.isArray(args.edits)) {
-        for (const item of args.edits) {
-          if (item && typeof item === 'object' && typeof (item as PatchOp).find === 'string' && (item as PatchOp).find.length > 0) {
-            ops.push({
-              find: (item as PatchOp).find,
-              replace: typeof (item as PatchOp).replace === 'string' ? (item as PatchOp).replace : '',
-            })
-          }
+      const ops: Array<{ find: string; replace: string }> = []
+      const append = (item: unknown) => {
+        const op = item as { find?: unknown; replace?: unknown } | null
+        if (!op || typeof op.find !== 'string' || !op.find ||
+            (op.replace !== undefined && typeof op.replace !== 'string')) {
+          throw new Error('Each edit requires nonempty "find" text and an optional string "replace".')
         }
-      } else if (typeof args.editsJson === 'string' && args.editsJson.trim()) {
-        const parsed = JSON.parse(args.editsJson)
-        if (!Array.isArray(parsed)) throw new Error('editsJson must be a JSON array of {find, replace} objects.')
-        for (const item of parsed) {
-          if (item && typeof item === 'object' && typeof (item as PatchOp).find === 'string' && (item as PatchOp).find.length > 0) {
-            ops.push({
-              find: (item as PatchOp).find,
-              replace: typeof (item as PatchOp).replace === 'string' ? (item as PatchOp).replace : '',
-            })
-          }
+        ops.push({ find: op.find, replace: op.replace ?? '' })
+      }
+      if (args.find !== undefined) append(args)
+      if (args.edits !== undefined && args.editsJson !== undefined) {
+        throw new Error('Provide edits or editsJson once.')
+      }
+      const edits = args.editsJson !== undefined ? JSON.parse(String(args.editsJson)) : args.edits
+      if (edits !== undefined) {
+        if (!Array.isArray(edits)) throw new Error('Edits must be an array of {find, replace} objects.')
+        edits.forEach(append)
+      }
+      if (!ops.length) throw new Error('Provide at least one edit.')
+
+      const original = ctx.activeArtifact.markdown
+      let updated = original
+      for (const [index, op] of ops.entries()) {
+        const first = updated.indexOf(op.find)
+        const problem = first < 0 ? 'was not found' : first !== updated.lastIndexOf(op.find) ? 'matches multiple locations' : ''
+        if (problem) {
+          throw new Error(`Edit ${index + 1} ${problem}. No edits applied. Use an exact, unique excerpt from the source.`)
         }
+        updated = updated.slice(0, first) + op.replace + updated.slice(first + op.find.length)
       }
-
-      if (ops.length === 0) {
-        throw new Error('Provide "find" + "replace" or "editsJson" with at least one non-empty "find" string.')
-      }
-
-      let updated = ctx.activeArtifact.markdown
-      const missing: string[] = []
-      let applied = 0
-      for (const op of ops) {
-        if (!updated.includes(op.find)) {
-          missing.push(op.find.slice(0, 80))
-          continue
-        }
-        updated = updated.replace(op.find, () => op.replace)
-        applied++
-      }
-
-      if (applied === 0) {
-        throw new Error(`None of the target snippets matched the active artifact: ${missing.join(' | ')}`)
-      }
-
       ctx.onUpdateActiveArtifact?.(updated)
-      const data = {
-        applied,
-        skipped: missing.length,
-        charsBefore: ctx.activeArtifact.markdown.length,
-        charsAfter: updated.length,
-      }
       return {
-        data,
-        content:
-          missing.length > 0
-            ? `Applied ${applied} patch(es) to ${ctx.activeArtifact.filename} (${missing.length} target(s) not found).`
-            : `Applied ${applied} patch(es) to ${ctx.activeArtifact.filename} (${data.charsBefore} -> ${data.charsAfter} chars).`,
+        data: { applied: ops.length, skipped: 0, charsBefore: original.length, charsAfter: updated.length },
+        content: `Staged ${ops.length} edit(s) for ${ctx.activeArtifact.filename} (${original.length} → ${updated.length} chars).`,
       }
     }
   }
@@ -1436,15 +1414,16 @@ async function executeBuiltinTool(
       if (nums.length === 0) {
         return { content: 'No valid numeric values provided.' }
       }
-      const sum = nums.reduce((a, b) => a + b, 0)
-      const avg = Number((sum / nums.length).toFixed(2))
-      const min = Math.min(...nums)
-      const max = Math.max(...nums)
+      const stats = numericStats()
+      for (const value of nums) collectNumber(stats, value)
+      const { count, sum, min, max } = stats
+      if (!Number.isFinite(sum)) throw new Error('The sum exceeds the numeric range.')
+      const avg = Number((sum / count).toFixed(2))
       const growthPct =
         nums.length >= 2 && nums[0] !== 0
           ? Number((((nums[nums.length - 1] - nums[0]) / Math.abs(nums[0])) * 100).toFixed(2))
           : 0
-      const data = { count: nums.length, sum, avg, min, max, growthPct, labels: labelsInput.some(Boolean) ? labels : [] }
+      const data = { count, sum, avg, min, max, growthPct, labels: labelsInput.some(Boolean) ? labels : [] }
       return {
         data,
         content: JSON.stringify(data, null, 2),
@@ -1541,13 +1520,34 @@ async function executeBuiltinTool(
       : AbortSignal.timeout(15000)
     const res = await fetch(targetUrl, { signal: fetchSignal, credentials: 'omit' })
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
-    const text = await res.text()
+    const mimeType = res.headers.get('content-type') ?? ''
+    if (mimeType && !/^(?:text\/|application\/(?:[\w.+-]*\+)?(?:json|xml)(?:[;\s]|$))/i.test(mimeType)) {
+      await res.body?.cancel().catch(() => {})
+      throw new Error(`Direct HTTP fallback supports text responses. Received ${mimeType}.`)
+    }
+    if (!res.body) throw new Error('The HTTP response did not contain a body.')
+    const reader = res.body.getReader()
+    const decoder = new TextDecoder()
+    let text = ''
+    let complete = false
+    try {
+      while (text.length <= maxChars) {
+        const chunk = await reader.read()
+        if (chunk.done) {
+          text += decoder.decode()
+          complete = true
+          break
+        }
+        text += decoder.decode(chunk.value.subarray(0, (maxChars + 1) * 4), { stream: true })
+      }
+    } finally {
+      if (!complete) await reader.cancel().catch(() => {})
+      reader.releaseLock()
+    }
     const truncated = text.length > maxChars
     return {
-      content: truncated
-        ? `${text.slice(0, maxChars)}\n\n[Truncated: showing ${maxChars} of ${text.length} chars]`
-        : text,
-      data: { url: targetUrl, length: text.length, truncated },
+      content: truncated ? `${text.slice(0, maxChars)}\n\n[Truncated at ${maxChars} characters]` : text,
+      data: { url: res.url || targetUrl, length: complete ? text.length : undefined, truncated },
     }
   }
 
@@ -1621,8 +1621,10 @@ export async function executeMcpTool(
       }
     }
 
+    const connection = isWorkspaceBrowserMcp(server) && ctx.browserSessionKey
+      ? { ...server, id: `${server.id}:${ctx.browserSessionKey}` } : server
     const calledResult = await callExternalWithSession(
-      server,
+      connection,
       'tools/call',
       { name: toolName, arguments: args },
       signal,

@@ -92,9 +92,9 @@ The app remembers the selected model for each provider. Re-enter the API key aft
 
 ### Use different models for planning and suggestions
 
-Under **Settings → Workflow models**, enable LLM planning to let a model produce a short plan and select relevant MCP tools from the enabled registry. The main model uses that plan as guidance, calls the selected tools when needed, and writes the result. You can assign a separate model to planning or follow-up suggestions. Leave a role's model ID empty to use the main model. All roles use the selected provider and credentials.
+Under **Settings → Workflow models**, enable LLM planning to let a model produce a short plan and recommend tools relevant to the task. The main model receives the plan and the tools available for the task. You can assign a separate model to planning or follow-up suggestions. Leave a role's model ID empty to use the main model. All roles use the selected provider and credentials.
 
-Start with a fast text model for planning and suggestions, then choose the main model for the complexity of the output and any required vision or tool calling. Planning adds one request, and optional follow-up suggestions add another after the result is ready. Click a generated suggestion to put it in the composer for review. If planning fails, the main model continues with the enabled registry. The MCP toggle applies to both planning and execution.
+Start with a fast text model for planning and suggestions, then choose the main model for the complexity of the output and any required vision or tool calling. Planning adds one request, and optional follow-up suggestions add another after the result is ready. Click a generated suggestion to put it in the composer for review. If planning fails, the main model continues with the tools available for the task. The MCP toggle applies to both planning and execution.
 
 ### Prompt caching
 
@@ -118,7 +118,7 @@ Open **Usage & Logs** in the sidebar. Filter by time, provider, model, role, sta
 
 ## MCP Hub
 
-Open **MCP** in the header to manage the four built-in servers (eleven tools, plus built-in resources and prompt templates) and any external Streamable HTTP servers. You can search across servers and tools, enable or disable individual servers or tools, test tools with a generated form or raw JSON, read MCP resources, render MCP prompts into chat, and review, edit, or clear stored memory.
+Open **MCP** in the header to manage the four built-in servers, including their tools, resources, and prompt templates and any external Streamable HTTP servers. You can search across servers and tools, enable or disable individual servers or tools, test tools with a generated form or raw JSON, read MCP resources, render MCP prompts into chat, and review, edit, or clear stored memory.
 
 <details>
 <summary>See the MCP Hub</summary>
@@ -145,7 +145,19 @@ Install Chrome or Chromium and run `npm run mcp:browser`. In **MCP Hub**, refres
 
 The server uses Playwright with the installed browser and the existing `.browser-mcp-profile` directory. It keeps that profile's cookies and site storage across restarts. Stop the previous server before starting the new one so that only one browser owns the profile. Set `MDE_CHROME_PATH` for a browser in a custom location or `MDE_BROWSER_PROFILE_DIR` for a separate automation profile.
 
+For web reading, the agent prefers Playwright and opens a temporary tab so the active tab stays where it was. If Playwright is unavailable or fails, the enabled Web Context Fetcher can read a text response directly. Browser CORS rules still apply to that fallback. Explicit screenshot requests save a Workspace image. When the user asks for visual analysis, select a vision-capable chat model. The agent sends screenshots up to 2 MB to that model.
+
+Browser MCP accepts browser origins on loopback by default. For a hosted Workspace, add its exact frontend origin to the comma-separated `MDE_BROWSER_MCP_ORIGINS` on the MCP server. Keep MCP on loopback for local installations. Use an authenticated HTTPS gateway if publishing it remotely. See the [MCP transport specification](https://modelcontextprotocol.io/specification/2025-03-26/basic/transports).
+
 Run `npm run test:browser-mcp` to check the server with a real browser and a local test page. The test uses a temporary profile.
+
+### Shared Browser MCP and Background Worker
+
+Both services default to localhost for single-user use. Configure `MDE_BROWSER_MCP_TOKENS` and `MDE_WORKER_TOKENS` before sharing the respective service. Each variable takes a JSON object mapping account names to distinct access tokens of at least 32 characters. Use stable account names so users can rotate tokens without losing their jobs or browser profiles. Set `MDE_BROWSER_MCP_ORIGINS` and `MDE_WORKER_ORIGINS` to the exact hosted Workspace origins, and expose the services only through HTTPS.
+
+For Browser MCP, add an `Authorization: Bearer …` header in the external server configuration. For the Worker, enter the URL and access token in **Settings → Remote Background Worker**. After a browser restart, re-enter the worker token and reconnect to continue viewing progress. The app keeps the worker token in memory and leaves it out of backups and job payloads.
+
+A Browser MCP account has its own browser profile. Each Agent run opens a separate MCP session with its own tabs. Browser sessions created by the Agent close when the run ends. Background job reads and cancellations are restricted to the job owner. Run `npm run test:browser-mcp` and `npm run test:worker` to verify both services locally.
 
 ## Data and trust
 

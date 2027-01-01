@@ -1,4 +1,5 @@
 import type { AttachedFile } from '../types'
+import { collectNumber, numericStats } from './numericStats.ts'
 
 // Parse logical records so quoted newlines don't affect row counts.
 function* records(text: string) {
@@ -38,7 +39,7 @@ export function csvReport(file: AttachedFile) {
   const headers = first.value.map((name, i) => name || `Column ${i + 1}`)
   const preview: string[][] = []
   const stats = headers.map(() => ({
-    count: 0, present: 0, sum: 0, min: Infinity, max: -Infinity,
+    ...numericStats(), present: 0,
     labels: [] as string[], values: [] as number[],
   }))
   let count = 0
@@ -52,10 +53,7 @@ export function csvReport(file: AttachedFile) {
       stat.present++
       const value = Number(raw)
       if (!Number.isFinite(value)) return
-      stat.count++
-      stat.sum += value
-      stat.min = Math.min(stat.min, value)
-      stat.max = Math.max(stat.max, value)
+      collectNumber(stat, value)
       if (stat.values.length < 12) {
         stat.values.push(value)
         stat.labels.push(i && row[0] ? row[0] : `Row ${count}`)
@@ -131,7 +129,7 @@ function decimal(value: number) {
 }
 
 function queryStats() {
-  return { rows: 0, present: 0, numeric: 0, sum: 0, min: Infinity, max: -Infinity }
+  return { ...numericStats(), rows: 0, present: 0 }
 }
 
 export function csvQueryReport(file: AttachedFile, { operation, field, groupBy }: CsvQuery) {
@@ -152,12 +150,7 @@ export function csvQueryReport(file: AttachedFile, { operation, field, groupBy }
     const update = (stats: ReturnType<typeof queryStats>) => {
       stats.rows++
       if (raw) stats.present++
-      if (Number.isFinite(value)) {
-        stats.numeric++
-        stats.sum += value
-        stats.min = Math.min(stats.min, value)
-        stats.max = Math.max(stats.max, value)
-      }
+      if (Number.isFinite(value)) collectNumber(stats, value)
     }
     update(totals)
     if (groupIndex === undefined) continue
@@ -172,10 +165,10 @@ export function csvQueryReport(file: AttachedFile, { operation, field, groupBy }
   }
   const result = (stats: ReturnType<typeof queryStats>) => {
     if (operation === 'count') return String(stats.present)
-    if (!stats.numeric) return '—'
+    if (!stats.count) return '—'
     switch (operation) {
       case 'sum': return decimal(stats.sum)
-      case 'average': return decimal(stats.sum / stats.numeric)
+      case 'average': return decimal(stats.sum / stats.count)
       case 'min': return decimal(stats.min)
       case 'max': return decimal(stats.max)
     }
@@ -185,7 +178,7 @@ export function csvQueryReport(file: AttachedFile, { operation, field, groupBy }
   const overall = result(totals)
   const summary = `**${file.name}** — ${title}: ${overall === '—' ? 'no numeric values' : overall} across ${totals.rows} rows${groupBy ? ` · ${groups.size} groups by ${groupBy}` : ''}.`
   const statsRow = (name: string, stats: ReturnType<typeof queryStats>) =>
-    `| ${tableCell(name)} | ${result(stats)} | ${stats.rows} | ${stats.numeric} | ${stats.rows - stats.present} | ${stats.present - stats.numeric} |`
+    `| ${tableCell(name)} | ${result(stats)} | ${stats.rows} | ${stats.count} | ${stats.rows - stats.present} | ${stats.present - stats.count} |`
   const groupPreview = [...groups].slice(0, 100)
   const markdown = [
     `# ${title}`, '', summary, '',

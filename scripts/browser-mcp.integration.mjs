@@ -27,9 +27,9 @@ const fixture = `<!doctype html><meta charset="utf-8"><title>MCP fixture</title>
   })
 </script>`
 
-async function startMcp(profile) {
+async function startMcp(profile, tokens = {}) {
   const child = spawn(process.execPath, ['server/browser-mcp-server.mjs'], {
-    env: { ...process.env, MDE_BROWSER_MCP_HOST: '127.0.0.1', MDE_BROWSER_MCP_PORT: '0', MDE_BROWSER_PROFILE_DIR: profile },
+    env: { ...process.env, MDE_BROWSER_MCP_HOST: '127.0.0.1', MDE_BROWSER_MCP_PORT: '0', MDE_BROWSER_PROFILE_DIR: profile, MDE_BROWSER_MCP_TOKENS: Object.keys(tokens).length ? JSON.stringify(tokens) : '' },
     stdio: ['ignore', 'pipe', 'inherit'],
   })
   const exited = once(child, 'exit')
@@ -59,14 +59,14 @@ async function startMcp(profile) {
   }
 }
 
-async function connect(endpoint) {
+async function connect(endpoint, token) {
   let rpcId = 0
   let session
   async function rpc(method, params) {
     const response = await fetch(endpoint, {
       method: 'POST',
       signal: AbortSignal.timeout(20000),
-      headers: { 'content-type': 'application/json', ...(session ? { 'mcp-session-id': session } : {}) },
+      headers: { 'content-type': 'application/json', ...(session ? { 'mcp-session-id': session } : {}), ...(token ? { Authorization: 'Bearer ' + token } : {}) },
       body: JSON.stringify({ jsonrpc: '2.0', id: ++rpcId, method, params }),
     })
     assert.equal(response.status, 200)
@@ -78,12 +78,13 @@ async function connect(endpoint) {
 
   await rpc('initialize', { protocolVersion: '2025-03-26' })
   const { tools } = await rpc('tools/list')
-  assert.equal(tools.length, 8)
-  return async (name, args, expectError = false) => {
+  assert.ok(tools.some(tool => tool.name === 'browser_read_url'))
+  const call = async (name, args, expectError = false) => {
     const result = await rpc('tools/call', { name: 'browser_' + name, arguments: args })
     assert.equal(Boolean(result.isError), expectError, result.content?.[0]?.text)
     return result.structuredContent ?? result.content
   }
+  return Object.assign(call, { sessionId: session })
 }
 
 test('Playwright Browser MCP controls a real browser and reuses its automation profile', { timeout: 90000 }, async () => {
@@ -104,7 +105,21 @@ test('Playwright Browser MCP controls a real browser and reuses its automation p
     assert.equal(health.chromeFound, true)
     const call = await connect(mcp.endpoint)
 
+    const denied = await fetch(mcp.endpoint, { method: 'OPTIONS', headers: { Origin: 'https://untrusted.example' } })
+    assert.equal(denied.status, 403)
+    const localOrigin = new URL(url).origin
+    const preflight = await fetch(mcp.endpoint, { method: 'OPTIONS', headers: { Origin: localOrigin } })
+    assert.equal(preflight.status, 204)
+    assert.equal(preflight.headers.get('access-control-allow-origin'), localOrigin)
     assert.equal((await call('navigate', { url, waitMs: 0 })).title, 'MCP fixture')
+    const page = await call('read_url', { url: url + 'second' })
+    assert.equal(page.title, 'Second tab')
+    assert.equal(page.text, 'Another page')
+    const tabsAfterRead = await call('tabs', { action: 'list' })
+    assert.deepEqual(tabsAfterRead.tabs.map(tab => [tab.title, tab.active]), [['MCP fixture', true]])
+    const concurrent = await connect(mcp.endpoint)
+    await concurrent('navigate', { url: url + 'second', waitMs: 0 })
+    assert.equal((await concurrent('tabs', { action: 'list' })).tabs[0].title, 'Second tab')
     const result = await call('click', { text: 'Start' })
     assert.equal(result.clicked.text, 'Start')
     assert.equal((await call('extract_content', { selector: '#status' })).text, 'Started')
@@ -135,6 +150,38 @@ test('Playwright Browser MCP controls a real browser and reuses its automation p
     try {
       await mcp?.stop()
     } finally {
+      site.close()
+      await rm(profile, { recursive: true, force: true })
+    }
+  }
+})
+
+test('Browser MCP isolates browser storage by account and rejects a foreign session', { timeout: 90000 }, async () => {
+  const profile = await mkdtemp(path.join(tmpdir(), 'mde-playwright-auth-'))
+  const site = createServer((_, res) => res.end('<title>Profile check</title>'))
+  const tokens = { alice: 'a'.repeat(40), bob: 'b'.repeat(40) }
+  let mcp
+  try {
+    site.listen(0, '127.0.0.1')
+    await once(site, 'listening')
+    const url = `http://127.0.0.1:${site.address().port}/`
+    mcp = await startMcp(profile, tokens)
+    assert.equal((await fetch(new URL('/health', mcp.endpoint))).status, 401)
+    const alice = await connect(mcp.endpoint, tokens.alice)
+    const bob = await connect(mcp.endpoint, tokens.bob)
+    await alice('navigate', { url, waitMs: 0 })
+    await alice('evaluate', { expression: 'localStorage.setItem("profile-check", "alice")' })
+    await bob('navigate', { url, waitMs: 0 })
+    const result = await bob('evaluate', { expression: 'localStorage.getItem("profile-check")' })
+    assert.equal(result[0].text, 'null')
+    const foreign = await fetch(mcp.endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': alice.sessionId, Authorization: 'Bearer ' + tokens.bob },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+    })
+    assert.equal(foreign.status, 404)
+  } finally {
+    try { await mcp?.stop() } finally {
       site.close()
       await rm(profile, { recursive: true, force: true })
     }
